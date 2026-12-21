@@ -1,0 +1,41 @@
+{
+  "ordinary": {
+    "v":1, "namespace":"garden.people.v1", "platform":"garden", "instance":"demo", "account":"login-a",
+    "conversation":{"kind":"group","id":"hall","thread":"plants"},
+    "actors":[{"ref":"guest","kind":"human","scope":"room","id":"visitor-8","label":"Fern"}],
+    "messages":[{"ref":"question","id":"msg-42","actor":"guest","kind":"live","atMs":1797000000000,"body":"How often do I water mint?","complete":true}],
+    "trigger":"question", "reason":"mention", "receivedAtMs":1797000000100
+  },
+  "offer":{"protocol":"chat-turn","v":1,"offer":"offer-1","capabilities":["history","receipt","invalidate-message"]},
+  "hello":{
+    "protocol":"chat-turn","v":1,"op":"hello","offer":"offer-1","nonce":"challenge-1","generation":"connection-1",
+    "implementation":{"package":"garden-example","version":"1.0.0","identity":"1"},"namespace":"garden.people.v1",
+    "replyTool":"garden_answer","capabilities":["receipt","history","invalidate-message"]
+  },
+  "negotiated":{"protocol":"chat-turn","v":1,"mode":"isolated","nonce":"challenge-1","session":"session-1","maxSlots":3,"capabilities":["history","receipt","invalidate-message"]},
+  "history":{
+    "protocol":"chat-turn","v":1,"op":"history","session":"session-1","namespace":"garden.people.v1","platform":"garden",
+    "instance":"demo","account":"login-a","conversation":{"kind":"dm","id":"inbox-9","thread":null}
+  },
+  "historyResult":{"protocol":"chat-turn","v":1,"historyToken":"segment-1","allowed":true,"legacy":false},
+  "event":{
+    "source":"garden","type":"garden.inbox","senderKey":"garden.dm","origin":"external","contextDelivery":"archive-only",
+    "run":"run-1","cursor":8,"ts":"2026-12-11T14:40:00.100Z","text":"chat-turn/1",
+    "meta":{"chat":{
+      "v":1,"session":"session-1","generation":"connection-1","turn":"public-1","historyToken":"segment-1",
+      "namespace":"garden.people.v1","platform":"garden","instance":"demo","account":"login-a",
+      "conversation":{"kind":"dm","id":"inbox-9","thread":null,"peer":"guest","localAudience":"dedicated","noCopies":true},
+      "actors":[{"ref":"guest","kind":"human","scope":"account","id":"user-9","label":"Fern"}],
+      "messages":[{"ref":"question","id":"msg-43","actor":"guest","kind":"live","atMs":1797000000000,"body":"The mint has sprouted!","complete":true}],
+      "trigger":"question","triggerKey":"msg-43","reason":"dm","receivedAtMs":1797000000100
+    }}
+  },
+  "turn":{"protocol":"chat-turn","v":1,"op":"turn","session":"session-1","run":"run-1","cursor":8,"turn":"public-1","historyToken":"segment-1","replyTicket":"EXAMPLE-ONLY-REPLACE-WITH-UUID"},
+  "delivery":{"protocol":"chat-turn","v":1,"delivery":"accepted"},
+  "receipt":{"protocol":"chat-turn","v":1,"turn":"public-1","accepted":true,"ok":true,"delivery":"accepted","calls":1,"historyToken":"segment-1"},
+  "reset":{"protocol":"chat-turn","v":1,"turn":"public-1","accepted":false,"ok":false,"delivery":"skipped","calls":0,"resetHistory":true,"historyToken":"segment-2"},
+  "cancel":{"protocol":"chat-turn","v":1,"op":"cancel","session":"session-1","turn":"public-1"},
+  "cancelResult":{"protocol":"chat-turn","v":1,"cancelled":true,"turn":"public-1"},
+  "invalidate":{"protocol":"chat-turn","v":1,"op":"invalidate-message","version":1,"session":"session-1","namespace":"garden.people.v1","platform":"garden","instance":"demo","account":"login-a","conversation":{"kind":"dm","id":"inbox-9","thread":null},"message":"msg-43"},
+  "invalidated":{"protocol":"chat-turn","v":1,"ok":true}
+}

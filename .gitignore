@@ -1,0 +1,11 @@
+node_modules/
+scratch/
+coverage/
+*.tgz
+*.log
+.env
+.env.*
+.npmrc
+.workshop-team/
+data/
+*.bak

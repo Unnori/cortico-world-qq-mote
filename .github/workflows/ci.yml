@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@v6
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck & Test & Build
+        run: pnpm run verify
+
+      - name: Pack and verify archive contents
+        run: |
+          mkdir -p "$RUNNER_TEMP/npm-package"
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/npm-package" > "$RUNNER_TEMP/pack.json"
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { existsSync, readdirSync, readFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          import { join } from 'node:path';
+
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          const report = JSON.parse(readFileSync(join(process.env.RUNNER_TEMP, 'pack.json'), 'utf8'));
+          const pack = Array.isArray(report) ? report[0] : report[pkg.name];
+          assert.equal(pack.id, `${pkg.name}@${pkg.version}`);
+          const files = new Map(pack.files.map(({ path, size }) => [path, size]));
+          const required = [
+            pkg.main,
+            pkg.cortico?.icon,
+            pkg.cortico?.describe,
+            pkg.cortico?.webUiClient,
+            pkg.cortico?.webUiStyle,
+            ...(pkg.cortico?.screenshots ?? []),
+            'README.md',
+            'README_en.md',
+            'CHANGELOG.md',
+            'ASSETS_LICENSE.md',
+          ].filter(Boolean);
+          for (const set of ['nori', 'phosphor', 'custom']) {
+            const dir = `assets/icons/${set}`;
+            if (!existsSync(dir)) continue;
+            const icons = readdirSync(dir).filter(name => name.endsWith('.svg'));
+            if (!icons.length) continue;
+            required.push(`${dir}/LICENSE.txt`);
+            if (set === 'nori') {
+              assert.match(readFileSync(`${dir}/LICENSE.txt`, 'utf8'), /^LicenseRef-Unnori-Icons-1\.0$/m);
+            }
+            for (const name of icons) {
+              required.push(`${dir}/${name}`);
+              if (set === 'nori') {
+                const id = name.replace(/(?:-mini)?\.svg$/, '');
+                required.push(`${dir}/${id}.svg`, `${dir}/${id}-mini.svg`);
+              }
+            }
+          }
+          for (const reqPath of new Set(required)) {
+            assert(files.get(reqPath.replace(/^\.\//, '')) > 0, `Missing or empty package file: ${reqPath}`);
+          }
+          if (existsSync('scripts/check-release-package.mjs')) {
+            const archive = join(process.env.RUNNER_TEMP, 'npm-package', pack.filename);
+            execFileSync(process.execPath, ['scripts/check-release-package.mjs', archive], { stdio: 'inherit' });
+          }
+          console.log(`Verified ${pack.filename}: ${files.size} files, ${pack.size} bytes`);
+          NODE
+
+      - name: Upload verified archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package/*.tgz
+          if-no-files-found: error
+          overwrite: true

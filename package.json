@@ -1,0 +1,87 @@
+{
+  "name": "cortico-world-qq-mote",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "QQ groups and allowlisted DMs over OneBot v11, with standard delivery or negotiated chat-turn/1 isolation.",
+  "author": "云纪 & 云洄",
+  "license": "MIT",
+  "homepage": "https://github.com/Unnori/cortico-world-qq-mote#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Unnori/cortico-world-qq-mote.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Unnori/cortico-world-qq-mote/issues"
+  },
+  "keywords": [
+    "cortico-world",
+    "cortico"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "packageManager": "pnpm@11.28.6",
+  "main": "./src/index.ts",
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "QQ Mote",
+    "locales": {
+      "zh": {
+        "displayName": "QQ Mote · 微尘 QQ",
+        "description": "通过本机 OneBot v11 接入 QQ 群聊和白名单私聊。可走标准主会话，或与支持 chat-turn/1 的 Bot 协商独立对话和固定回复。"
+      },
+      "en": {
+        "displayName": "QQ Mote",
+        "description": "QQ groups and allowlisted DMs over local OneBot v11. Use standard delivery or negotiate isolated turns with fixed replies via chat-turn/1."
+      }
+    },
+    "tags": [
+      "im",
+      "qq",
+      "external-setup",
+      "unofficial-api"
+    ],
+    "icon": "assets/icon.png",
+    "webUiClient": "dist/webui-81190a07fd3f.js",
+    "describe": "describe.json",
+    "webUiStyle": "dist/webui-5ca76015e845.css"
+  },
+  "files": [
+    "assets/icon.png",
+    "dist/webui-81190a07fd3f.js",
+    "dist/webui-5ca76015e845.css",
+    "src",
+    "describe.json",
+    "README.md",
+    "README_en.md",
+    "chat-turn",
+    "compatibility.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "assets/icons/nori",
+    "ASSETS_LICENSE.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "typecheck:web": "tsc -p tsconfig.web.json",
+    "build:webui": "node scripts/build-webui.mjs",
+    "build": "node scripts/build-webui.mjs",
+    "test": "vitest run",
+    "test:contract": "node chat-turn/check.mjs",
+    "verify": "pnpm run typecheck && pnpm run typecheck:web && pnpm run build:webui && pnpm run test:contract && pnpm run test",
+    "prepack": "node scripts/build-webui.mjs"
+  },
+  "dependencies": {
+    "sharp": "0.35.5",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/ws": "^8.5.13",
+    "cortico": "0.2.21",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

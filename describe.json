@@ -1,0 +1,226 @@
+{
+  "tools": [
+    {
+      "name": "qqmote_reply",
+      "description": "回复当前群聊或私聊触发句并结束本轮。配图间隔至少两条已确认文字；遇冲突、关闭或缺图只发文字。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "turn": {
+            "type": "string",
+            "description": "当前现场头的 turn"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "回复正文，不含链接或消息代码。提人用发言人昵称或“刚才说……的那位”，动作描写也不用 p8、m3 等内部编号。"
+          },
+          "sticker": {
+            "type": "string",
+            "enum": [
+              "招呼",
+              "开心",
+              "偷笑",
+              "得意",
+              "撒娇",
+              "害羞",
+              "抱抱",
+              "加油",
+              "晚安",
+              "吃瓜",
+              "疑惑",
+              "震惊",
+              "委屈",
+              "无语",
+              "傲娇",
+              "摆烂",
+              "害怕",
+              "道歉",
+              "感谢",
+              "玩梗"
+            ],
+            "description": "可选，随文字附一张本地表情"
+          },
+          "stickerFolder": {
+            "type": "string",
+            "maxLength": 32,
+            "description": "可选，限定从指定角色或用途目录选图（需配合 sticker 使用）"
+          }
+        },
+        "required": [
+          "turn",
+          "text"
+        ]
+      },
+      "tags": [
+        "speak"
+      ],
+      "summary": {
+        "zh": "回复当前群聊或私聊触发消息，可随文字附一张本地表情。",
+        "en": "Replies once to the triggering group or direct message with text and an optional local sticker."
+      }
+    },
+    {
+      "name": "qqmote_skip",
+      "description": "决定本轮不发言并直接结束。适用于对方明显在找本号的另一位使用者、话题无关、插话突兀、已有人答完或避免多机器人互刷。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "turn": {
+            "type": "string",
+            "description": "当前现场头的 turn"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "可选，简短说明保持沉默的原因"
+          },
+          "conflict": {
+            "type": "boolean",
+            "description": "仅当本轮发言确实直接辱骂你或明确要求你停止发言时填 true，不含引用、玩笑或针对他人。冲突时不要贴表情。"
+          },
+          "react": {
+            "type": "string",
+            "enum": [
+              "like",
+              "heart",
+              "laugh",
+              "doge",
+              "ok",
+              "party",
+              "hug"
+            ],
+            "description": "可选，不发文字仅贴一个轻量表情"
+          }
+        },
+        "required": [
+          "turn"
+        ]
+      },
+      "tags": [
+        "flow"
+      ],
+      "summary": {
+        "zh": "决定本轮不回复并直接结束，适合对方在找本号的另一位使用者、话题无关或避免多机器人互刷时使用。",
+        "en": "Ends the current turn silently without sending a message when no reply is appropriate."
+      }
+    },
+    {
+      "name": "qqmote_summary",
+      "description": "只读查看本群今天、昨天或近 7 天已整理的阶段聊天摘要。仅在被问及总结或回顾较早讨论时调用。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "turn": {
+            "type": "string",
+            "description": "当前现场头的 turn"
+          },
+          "range": {
+            "type": "string",
+            "enum": [
+              "today",
+              "yesterday",
+              "7d"
+            ],
+            "description": "时间范围，默认 today"
+          }
+        },
+        "required": [
+          "turn"
+        ]
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": {
+        "zh": "只读查看本群今天、昨天或近 7 天已整理的阶段聊天摘要，用于回答群聊总结或回顾。",
+        "en": "Reads periodic chat summaries of the current group for today, yesterday, or the past 7 days."
+      }
+    },
+    {
+      "name": "qqmote_search",
+      "description": "只读检索本群近 7 天文字聊天记录（不含图片）。仅在需要核实较早聊过的人、事或外号时调用。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "turn": {
+            "type": "string",
+            "description": "当前现场头的 turn"
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 40,
+            "description": "关键词（可选）"
+          },
+          "speaker": {
+            "type": "string",
+            "maxLength": 40,
+            "description": "发言人昵称片段（可选）"
+          },
+          "days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 7,
+            "description": "回溯天数（1-7，默认 7）"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8,
+            "description": "最多返回条数（1-8，默认 6）"
+          }
+        },
+        "required": [
+          "turn"
+        ]
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": {
+        "zh": "只读检索本群近 7 天的纯文字流水账（按关键词或发言人），物理限定于当前群。",
+        "en": "Searches redacted text-only chat history of the current group within the past 7 days."
+      }
+    }
+  ],
+  "events": [
+    {
+      "type": "qqmote.scene",
+      "trigger": "flush",
+      "tags": [
+        "snapshot"
+      ],
+      "description": {
+        "zh": "被提及、叫名、引用、白名单私聊或旁听时的近期现场，默认最多 80 条（可配 10–100 条）。支持续接时，群内纯呼叫者可在 30 秒内补图或提问，最多自动续接一次。附件至多 4 个、合计 10 MB。",
+        "en": "Recent messages (default 80, configurable 10–100) for mentions, names, quotes, allowlisted DMs or ambient turns. Compatible bots can take one follow-up within 30 seconds of a bare group call, from the caller only. Up to 4 attachments, 10 MB total."
+      }
+    },
+    {
+      "type": "qqmote.result",
+      "description": {
+        "zh": "单 Core 临时会话的处理回执与耗时指标。",
+        "en": "Receipt and latency metrics for a single-Core temporary turn."
+      }
+    },
+    {
+      "type": "qqmote.start",
+      "description": {
+        "zh": "核对聊天能力公告的本次启动标记，仅归档，不含消息正文。",
+        "en": "Archive-only run marker for checking a chat offer. Contains no chat message."
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "key": "worlds.qqmote.env",
+      "title": "群聊与私聊现场",
+      "role": "envPrompt",
+      "content": "按行序和引用理解。p 标发言账号，m 标消息，@你指本号。回复和动作里用发言人昵称或“说……的那位”，不用内部编号。群体复读不归个人。m1#2 指首条第 2 附件；“GIF动图2×2四帧”是同一动图的连续帧①→④。缺引用或原图请重发，不猜、不解释内部窗口。\n- 续接（原因=followup）只回应呼叫者新增的问题或图片，已答完可跳过。\n- 发言用 qqmote_reply（至多一条），问旧图可请对方引用，争吵不配图，未确认勿重发。\n- 找本号共用者、无关、突兀、已答完或机器人互刷时用 qqmote_skip。\n- 仅应要求总结或查证时用 qqmote_summary / qqmote_search（本群近 7 天文字）。\n- 旁听（原因=ambient）无图非点名，只接近期热聊，无必要即 qqmote_skip。\n"
+    }
+  ]
+}
