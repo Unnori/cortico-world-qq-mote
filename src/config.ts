@@ -79,6 +79,16 @@ export interface DmConfig {
   backfill: boolean;
 }
 
+export type ProactiveFilterMode = 'all' | 'custom';
+
+export interface ProactiveConfig {
+  enabled: boolean;
+  filterMode: ProactiveFilterMode;
+  allowGroups: string;
+  allowUsers: string;
+  allowUnlisted: boolean;
+}
+
 export interface AmbientConfig {
   enabled: boolean;
   groups: string;
@@ -161,6 +171,26 @@ export interface StickersConfig {
   steal: StickerStealConfig;
 }
 
+export interface PolicyConfig {
+  defaultMuteMinutes?: number;
+  deliveryReserve?: number;
+}
+
+export interface CatalogConfig {
+  publicDir?: string;
+  protectedDirs?: string[];
+}
+
+export interface MediaTransportSectionConfig {
+  mode?: 'base64_ws' | 'shared_dir' | 'unavailable';
+  sharedUploadDir?: string;
+  remoteUploadPrefix?: string;
+  nativeAudio?: boolean;
+  nativeVideo?: boolean;
+  allowDowngradeToFile?: boolean;
+  isRemoteEndpoint?: boolean;
+}
+
 export interface QQMoteConfigSection {
   chatMode?: ''|'auto'|'standard'|'isolated'|'legacy';
   accessCode?:string;
@@ -190,12 +220,16 @@ export interface QQMoteConfigSection {
   scene?: SceneConfig;
   split?: SplitConfig;
   dm?: DmConfig;
+  proactive?: Partial<ProactiveConfig>;
   ambient?: AmbientConfig;
   archive?: ArchiveConfig;
   digest?: DigestConfig;
   signature?: Partial<SignatureConfig>;
   poke?: Partial<PokeConfig>;
   welcome?: Partial<WelcomeConfig>;
+  policy?: PolicyConfig;
+  catalog?: CatalogConfig;
+  mediaTransport?: MediaTransportSectionConfig;
 }
 
 export const DEFAULT_STANDARD_INITIAL_LINES = 15;
@@ -236,6 +270,14 @@ export const WELCOME_DEFAULTS: WelcomeConfig = {
 
 export const DM_DEFAULTS: DmConfig = {
   enabled: false, allowUsers: '', maxPer10Minutes: 20, backfill: false,
+};
+
+export const PROACTIVE_DEFAULTS: ProactiveConfig = {
+  enabled: true,
+  filterMode: 'all',
+  allowGroups: '',
+  allowUsers: '',
+  allowUnlisted: false,
 };
 
 export const AMBIENT_DEFAULTS: AmbientConfig = {
@@ -311,12 +353,16 @@ export const QQMOTE_DEFAULTS: QQMoteConfigSection = {
   scene: { ...SCENE_DEFAULTS },
   split: { ...SPLIT_DEFAULTS },
   dm: { ...DM_DEFAULTS },
+  proactive: { ...PROACTIVE_DEFAULTS },
   ambient: { ...AMBIENT_DEFAULTS },
   archive: { ...ARCHIVE_DEFAULTS },
   digest: { ...DIGEST_DEFAULTS },
   signature: { ...SIGNATURE_DEFAULTS },
   poke: { ...POKE_DEFAULTS },
   welcome: { ...WELCOME_DEFAULTS },
+  policy: { defaultMuteMinutes: 30, deliveryReserve: 1 },
+  catalog: { publicDir: '', protectedDirs: [] },
+  mediaTransport: { mode: 'base64_ws', nativeAudio: true, nativeVideo: true, allowDowngradeToFile: false, isRemoteEndpoint: false },
 };
 
 export function parseIdList(raw: unknown): string[] {
@@ -679,6 +725,43 @@ export function resolveDmConfig(raw?: Partial<DmConfig>): DmConfig {
   return dm;
 }
 
+export function resolveProactiveConfig(raw?: Partial<ProactiveConfig>): ProactiveConfig {
+  if (raw !== undefined && (!raw || typeof raw !== 'object' || Array.isArray(raw))) {
+    throw new Error('请检查主动发消息配置');
+  }
+  const p = raw ?? {};
+  if (p.enabled !== undefined && typeof p.enabled !== 'boolean') {
+    throw new Error('请检查主动发消息开关');
+  }
+  const filterMode: ProactiveFilterMode = p.filterMode === undefined || p.filterMode === 'all'
+    ? 'all'
+    : p.filterMode === 'custom'
+      ? 'custom'
+      : (() => { throw new Error('请检查主动发消息范围模式'); })();
+  if (p.allowUnlisted !== undefined && typeof p.allowUnlisted !== 'boolean') {
+    throw new Error('请检查允许未加白名单号码开关');
+  }
+  const rawGroups = p.allowGroups === undefined ? '' : p.allowGroups;
+  const rawUsers = p.allowUsers === undefined ? '' : p.allowUsers;
+  if ((typeof rawGroups !== 'string' && !Array.isArray(rawGroups))
+      || (typeof rawUsers !== 'string' && !Array.isArray(rawUsers))) {
+    throw new Error('请检查主动发消息白名单格式');
+  }
+  const groupIds = parseIdList(rawGroups);
+  const userIds = parseIdList(rawUsers);
+  return {
+    enabled: p.enabled !== false,
+    filterMode,
+    allowGroups: groupIds.join(', '),
+    allowUsers: userIds.join(', '),
+    allowUnlisted: p.allowUnlisted === true,
+  };
+}
+
+export function safeProactiveConfig(raw?: Partial<ProactiveConfig>): ProactiveConfig {
+  try { return resolveProactiveConfig(raw); } catch { return { ...PROACTIVE_DEFAULTS }; }
+}
+
 export function resolveAmbientConfig(raw?: Partial<AmbientConfig>): AmbientConfig {
   const a: AmbientConfig = { ...AMBIENT_DEFAULTS, ...(raw ?? {}) };
   const intIn = (v: number, min: number, max: number) => Number.isSafeInteger(v) && v >= min && v <= max;
@@ -806,6 +889,7 @@ export function connection(cfg: QQMoteConfigSection) {
   const scene = resolveSceneConfig(cfg.scene);
   if (cfg.split !== undefined) resolveSplitConfig(cfg.split, scene);
   const dm = resolveDmConfig(cfg.dm);
+  const proactive = resolveProactiveConfig(cfg.proactive);
   const ambient = resolveAmbientConfig(cfg.ambient);
   const archive = resolveArchiveConfig(cfg.archive);
   const digest = resolveDigestConfig(cfg.digest);
@@ -831,7 +915,7 @@ export function connection(cfg: QQMoteConfigSection) {
   cfg.limits = limits;
   const groupLimits = resolveGroupLimits(cfg.groupLimits);
   cfg.groupLimits = serializeGroupLimits(groupLimits);
-  return { group, groups, url, self, scene, dm, ambient, archive, digest, dmUsers: dm.enabled ? parseIdList(dm.allowUsers) : [] };
+  return { group, groups, url, self, scene, dm, proactive, ambient, archive, digest, dmUsers: dm.enabled ? parseIdList(dm.allowUsers) : [] };
 }
 
 export function qqmoteConfigGroup(t: typeof zh, managed = false): ConfigGroup {
@@ -961,6 +1045,22 @@ export function dmConfigGroup(t: typeof zh): ConfigGroup {
         'worlds.qqmote.dm.enabled': { type: 'boolean', title: t.dmEnabled, description: t.dmEnabledHint, 'x-hot': false },
         'worlds.qqmote.dm.allowUsers': { type: 'string', title: t.dmAllowUsers, description: t.dmAllowUsersHint, 'x-hot': false },
         'worlds.qqmote.dm.maxPer10Minutes': { type: 'integer', title: t.dmMaxPer10Minutes, minimum: 1, maximum: 256, 'x-hot': false },
+      },
+    },
+  };
+}
+
+export function proactiveConfigGroup(t: typeof zh): ConfigGroup {
+  return {
+    id: 'world:qqmote:proactive', owner: 'world:qqmote',
+    schema: {
+      type: 'object', title: t.proactiveTitle, description: t.proactiveSectionHint,
+      properties: {
+        'worlds.qqmote.proactive.enabled': { type: 'boolean', title: t.proactiveEnabled, description: t.proactiveEnabledHint, 'x-hot': true },
+        'worlds.qqmote.proactive.filterMode': { type: 'string', title: t.proactiveFilterMode, enum: ['all', 'custom'], 'x-hot': true },
+        'worlds.qqmote.proactive.allowGroups': { type: 'string', title: t.proactiveAllowGroups, description: t.proactiveAllowGroupsHint, 'x-hot': true },
+        'worlds.qqmote.proactive.allowUsers': { type: 'string', title: t.proactiveAllowUsers, description: t.proactiveAllowUsersHint, 'x-hot': true },
+        'worlds.qqmote.proactive.allowUnlisted': { type: 'boolean', title: t.proactiveAllowUnlisted, description: t.proactiveAllowUnlistedHint, 'x-hot': true, 'x-warning': true },
       },
     },
   };

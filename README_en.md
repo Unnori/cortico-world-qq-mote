@@ -33,7 +33,7 @@
   </picture>
 </p>
 
-> **Cortico Layer & Tags**: `kind = "world"` · `api = 6` · Tags: `im` · `qq` · `external-setup` · `unofficial-api` · Release `1.0.0` · Tested on Cortico `0.2.21`
+> **Cortico Layer & Tags**: `kind = "world"` · `api = 6` · Tags: `im` · `qq` · `external-setup` · `unofficial-api` · Version `1.2.1` · Tested on Cortico `0.2.21`
 
 ---
 
@@ -45,14 +45,15 @@
 
 ## ✨ Highlights
 
-- **Standard or isolated delivery**: Runs standalone with Cormini, CortiV or other Bots via a cross-channel FIFO standard queue, or negotiates `chat-turn/1` isolation with `cortico-bot-mote` `1.0.0`. Switch delivery mode directly from the Channels panel.
+- **Standard or isolated delivery**: Runs standalone with CorMini, CortiV or other Bots via a cross-channel FIFO standard queue, or negotiates `chat-turn/1` isolation with `cortico-bot-mote` `1.2.1`. Switch delivery mode directly from the Channels panel.
+- **Proactive QQ messaging from desktop or console**: Outside active QQ turns, Coo can inspect allowlisted targets via `qqmote_targets` and send messages via `qqmote_send` by group ID, QQ ID, group name, friend remark, or nickname. **Tuning → Proactive Messaging** shows only the friends and listening groups already allowlisted on the Channels home tab (switching between all allowlisted or per-target checkboxes with hot reload), with automatic cross-group guards during active standard-mode QQ group turns.
 - **Poke & welcome responders**: React to group pokes and new-member joins with `off`, zero-token random `fixed` phrases (registered as bot echoes so they never pollute memory), or `llm` replies with optional recent-chat context.
 - **Recall stop-loss loop**: On group or DM recall notices, immediately cancels pending debounced wakes and queued turns, strips affected lines from live buffers and the 7-day text archive, and sends `invalidate-message` so compatible Bots suspend linked memories.
 - **Natural group chat feel**: Decodes 260+ QQ QFace and `mface` stickers, opens a 35s follow-up window anchored to confirmed delivery, supports reaction-only skips via `qqmote_skip.react`, offers hot-reload multi-bubble splitting (2–6 parts; whole message by default on shared logins), and renders inbound GIFs as 2×2 four-frame vision grids.
 
 ## 🚀 30-Second Quick Start
 
-Mount `cortico-world-qq-mote` (World ID `qqmote`) in an existing Bot deployment. It starts disabled. Pair with `cortico-bot-mote` `1.0.0` for isolated turns, member cards and recall-linked memory suspension.
+Mount `cortico-world-qq-mote` (World ID `qqmote`) in an existing Bot deployment. It starts disabled. Pair with `cortico-bot-mote` `1.2.1` for isolated turns, member cards and recall-linked memory suspension.
 
 1. Start a local OneBot v11 forward WebSocket server (pre-filled with `ws://127.0.0.1:3001`; shorthands like `127.0.0.1:3001` or `localhost:3001` are normalized automatically).
 2. Enable the World and open **QQ Channels → OneBot Connection**: if your OneBot server requires an Access Token, enter it directly in the panel (saved to `.env` as `CORTICO_QQMOTE_TOKEN`, or leave blank if unset). Click **Save & enable**—blank `expectedSelfId` binds automatically on first login, and `chatMode` defaults to `auto`.
@@ -133,6 +134,7 @@ Mount `cortico-world-qq-mote` (World ID `qqmote`) in an existing Bot deployment.
 | `groupIds`, `listenGroups` | Primary group ID string and listener array; omit to follow primary, `[]` stops group listeners. |
 | `expectedSelfId` | Required for extra groups or DMs; mismatched logins stop connection. |
 | `dm.enabled`, `dm.allowUsers` | Off. Allowlisted peers only; default 20 wakes per 10m; DM backfill off. |
+| `proactive.enabled`, `filterMode`, `allowGroups`, `allowUsers`, `allowUnlisted` | Hot-reload proactive messaging: enabled by default with `filterMode: "all"` (all listening groups & DM allowlist friends from Channels), or switch to `"custom"` for per-target checkboxes; `allowUnlisted` defaults off (allows explicit numeric IDs with `targetType`). |
 | `dedicatedLogin`, `sharedAccount` | Both off. Shared status overrides dedicated status and requires per-group partner grants. |
 | `ignoreUsers`, `sharedBotPeers` | Ignore list suppresses wakes without changing identity; matched shared-account Bot lines never wake or serve as evidence. |
 | `wakeWords`, `wakeOnReply`, `backfill` | Empty wake words; quote wake and group backfill on by default (subject to history partitioning). |
@@ -161,6 +163,8 @@ Stop writes and back up the World package, configuration, data directory, sticke
 | `qqmote_skip` | Tool · `flow` | Ends silently without text; optional `react` (`like` / `heart` / `laugh` / `doge` / `ok` / `party` / `hug`) posts a light reaction. |
 | `qqmote_summary` | Tool · `read` | Reads prepared group summaries (`today`, `yesterday`, `7d`) when archive is enabled on direct group wakes. |
 | `qqmote_search` | Tool · `read` | Searches up to 7 days of redacted text-only archive in the current group by keyword or speaker. |
+| `qqmote_targets` | Tool · `read` | Lists allowlisted QQ groups and friends (names, remarks, nicknames, and IDs) authorized for proactive messaging. |
+| `qqmote_send` | Tool · `act` | Proactively sends a QQ message outside QQ turns by group ID, QQ ID, group name, remark, or nickname (optional local sticker). |
 | `qqmote.scene` | Event · `snapshot` | Current conversation frame with up to 4 attachments. |
 | `qqmote.result` | Event | Isolated-turn receipt and stage latency metrics. |
 | `qqmote.start` | Internal event | Archive-only run marker for offer verification. |

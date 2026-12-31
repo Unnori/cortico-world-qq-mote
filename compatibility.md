@@ -1,6 +1,12 @@
-# QQ Mote 1.0.0 · Bot 兼容性 / Bot compatibility
+# QQ Mote Lightweight Core (L1) · Bot 兼容性 / Bot compatibility
 
 [中文说明](README.md) · [English guide](README_en.md) · [chat-turn/1](chat-turn/README.md) · [Protocol in English](chat-turn/README_en.md)
+
+## 轻量版能力协商与回退 / L1 Capability Negotiation
+
+- `chat-turn/1` 新增 `attachments`、`deferred-delivery`、`artifact-catalog`、`room-policy` 4 项可选能力；默认保留 1.0.0 基础 `qqmote_reply` schema（仅字符串字段），只有在协商成功后才暴露 `attachments` 数组与扩展回执。
+- `chatMode: "isolated"` 下若未能完成 `chat-turn/1` 协商，严格停止投递，不静默回退到 `standard`。
+- `StandardHub` 标准模式已接入群秩序固定命令与静默控制（及只读遗留禁表情），不开放私有成果延迟交付。
 
 2026-12-20 · Cortico 0.2.21 · Node.js 22.23.5 · World API 6 · `qqmote` · `onebot.qq.opaque.v1` · `qqmote_reply`
 

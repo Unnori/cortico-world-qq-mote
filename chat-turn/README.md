@@ -46,6 +46,10 @@
 | `invalidate-message` | 已获准来源可按原场景、消息号和 `version:1` 报编辑或撤回。阻止旧证据提交或暂停相关记忆，重复通知幂等。无此能力时按保存当时所知为准。 |
 | `ambient`、`followup`、`skip`、`stickers` | 分别允许旁听、有限续接、主动沉默和发送样式。旁听、续接不能写卡或珍藏。 |
 | `legacy-keys`、`legacy-tasks` | 可选旧实现兼容。旧键另需本地确认；后台任务沿用旧 v2，不能用来发送。新作者可以都省略。 |
+| `attachments`（1.1） | 仅在双方协商后，允许 `qqmote_reply` 声明可选 `attachments` 短引用数组（最多 4 件，`A1..An`/`P1..Pn`），并在发送回执中附带分单元 `items` 与 `messageId`。协商前严格省略，确保旧端 1.0 校验通过。 |
+| `deferred-delivery`（1.1） | 支持渠道端基于已持久化长期归属发起 `op:"delivery-turn"` 独立交付回合（仅挂载 `reply` 与 `skip`，禁 ACT 与写卡）。满 24 小时积压置 `askConfirmationOnly:true` 先询问，超过 7 天过期不发。 |
+| `artifact-catalog`（1.1） | 只读分页检索实例管理者配置的公共资料目录，返回净化短引用 `P1..Pn` 与元数据，不暴露真实路径；撤权推进 `catalogEpoch` 立即失效旧引用。 |
+| `room-policy`（1.1） | 支持渠道端通知 `op:"message-revoked"` 以冻结相关未提交委托确认单并撤销已公开作品映射；配合群内五项限制与实时 `no_cache:true` 群管核权。 |
 
 忙碌且明确未受理（`{error:"Turn busy"}`）才可在原期限内重试。`resetHistory:true` 和 `warmReset:true` 合计只重建一次，必须是未受理、`ok:false`、`calls:0`、`delivery:"skipped"` 且没有实际发送。保持触发键，换轮次、归档和凭据。历史失效时只保留可独立分离的本次实时正文，清掉旧引用、增量、附件和展开内容；无法分离就结束。已受理、已有平台动作、超时或结果不明均不重投。
 

@@ -5,7 +5,7 @@ import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import type { WorldHost } from 'cortico/core/types.ts';
 import type { StickerAutoTagConfig, StickerStealConfig } from './config.ts';
-import { isRecord, type Line, type LineMedia } from './normalize.ts';
+import { isProtocolStickerMeta, isRecord, type Line, type LineMedia } from './normalize.ts';
 import { isAllowedVisionApiUrl, isPublicAddress, type SignatureLookup } from './signature.ts';
 import { isStickerTagBatchSize, STICKER_TAG_BATCH } from './sticker-batch.ts';
 export { isAllowedVisionApiUrl };
@@ -115,8 +115,7 @@ export function hasJpegExif(buf: Buffer): boolean {
 /** 纯协议字段判据：只认 emoji_id 非空或 sub_type != 0，绝不信 summary 文本防偷普通照片/截图。 */
 export function isProtocolSticker(media: Pick<LineMedia, 'type' | 'subType' | 'emojiId'>): boolean {
   if (media.type !== 'image') return false;
-  if (media.emojiId) return true;
-  return media.subType !== undefined && media.subType !== 0;
+  return isProtocolStickerMeta(media);
 }
 
 export interface PhysicalGateResult {

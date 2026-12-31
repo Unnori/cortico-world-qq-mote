@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { ChatLink,discover,selectDelivery } from './chat-turn.ts';
 import { join } from 'node:path';
@@ -17,9 +17,10 @@ import { groupReason, localQuote, recoverQuote } from './quotes.ts';
 import {
   accountEndpoint, AMBIENT_DEFAULTS, ambientConfigGroup, ARCHIVE_DEFAULTS, archiveConfigGroup, connection, detectLimitPreset, DIGEST_DEFAULTS,
   DM_DEFAULTS, dmConfigGroup, effectiveDmLimits, effectiveGroupLimits, groupList, limitsConfigGroup, normalizeLoopbackWsUrl, noticesConfigGroup,
-  tagPeerBot, parseIdList, qqmoteConfigGroup, QQMOTE_TOKEN, QQMOTE_VISION_KEY, resolveAmbientConfig, resolveArchiveConfig, resolveDigestConfig,
-  resolveDmConfig, resolveSceneConfig, resolveSharedBotPeers, resolveStickerGap, safeGroupLimits, safeIgnoreUsers, safeLimitsConfig,
-  safePokeConfig, safeSignatureConfig, safeSplitConfig, safeStickerConfig, safeWelcomeConfig, SCENE_DEFAULTS, signatureConfigGroup, splitConfigGroup,
+  proactiveConfigGroup, tagPeerBot, parseIdList, qqmoteConfigGroup, QQMOTE_TOKEN, QQMOTE_VISION_KEY, resolveAmbientConfig,
+  resolveArchiveConfig, resolveDigestConfig, resolveDmConfig, resolveSceneConfig, resolveSharedBotPeers, resolveStickerGap, safeGroupLimits,
+  safeIgnoreUsers, safeLimitsConfig, safePokeConfig, safeProactiveConfig, safeSignatureConfig, safeSplitConfig, safeStickerConfig,
+  safeWelcomeConfig, SCENE_DEFAULTS, signatureConfigGroup, splitConfigGroup,
   type LimitPresetId, type QQMoteConfigSection, type SharedBotPeerRule, type StickerDeliveryMode,
 } from './config.ts';
 import { expandSceneForwards, OneBot, type OneBotOptions } from './driver.ts';
@@ -30,12 +31,12 @@ import {
   blockToRejectReason, ChatLimits, fingerprint, idleSendWindowSnapshot, PARTIAL_REASON_LABEL, SEND_BLOCK_TEXT, WakeBudget,
   type PartialSendReason, type SendWindowSnapshot,
 } from './limits.ts';
-import { attachments, deliveredMediaIds, MediaCache, ordinaryImage } from './media.ts';
+import { attachments, deliveredMediaIds, MAX_ATTACHMENTS, MAX_BYTES, MediaCache, ordinaryImage, readFullImageForSlot, type RawMediaCaptureEntry } from './media.ts';
 import { createI18n } from './locales/i18n-kit.ts';
 import zh from './locales/zh.json' with { type: 'json' };
 import en from './locales/en.json' with { type: 'json' };
 import { Monitor, type Summary, type TurnMode } from './monitor.ts';
-import { idOf, isRecord, normalize, normalizePrivate, redact, type Line, type Reason } from './normalize.ts';
+import { idOf, isRecord, normalize, normalizePrivate, redact, type Line, type LineImageSlot, type Reason } from './normalize.ts';
 import { NoticeCooldown, parsePokeNotice, parseWelcomeNotice, pickFixedNoticeReply, type ParsedPokeNotice, type ParsedWelcomeNotice } from './notices.ts';
 import { QUEUE_WAIT_MS, TURN_EXEC_MS, TurnQueue, type Slot } from './queue.ts';
 import { rememberKey, seedLegacy } from './recent.ts';
@@ -44,9 +45,14 @@ import { LIVE_STALE_MS, opaqueId, SceneBuffer, withHistory, type SceneLimits,typ
 import { applySignature } from './signature.ts';
 import { planSplitBubbles, signPlannedChunks, takeSplitWaitMs } from './split.ts';
 import { StandardHub } from './standard-hub.ts';
+import { DeliveryBindingsStore } from './delivery-bindings.ts';
+import { detectTransportCapabilities, sendMediaUnits, type MediaUnitInput, type UnitDeliveryResult } from './async/transport.ts';
 import { StickerAutoTagger, StickerStealer } from './sticker-ai.ts';
 import { pickSticker, StickerLibrary, type Mood, type PickedSticker } from './stickers.ts';
-import { applyReplyBudget, failed, replyBudgetFor, replyTool, searchTool, SKIP_REACT_EMOJI_ID, skipTool, summaryTool, type SummaryRange } from './tools.ts';
+import {
+  applyReplyBudget, failed, proactiveSendTool, replyBudgetFor, replyTool, searchTool, SKIP_REACT_EMOJI_ID, skipTool, summaryTool, targetsTool,
+  type ProactiveTargetFilter, type ProactiveTargetKind, type SummaryRange,
+} from './tools.ts';
 
 const RECENT_SCENES = 256;
 const CONFIRMED_TTL_MS = 2 * 60 * 60 * 1000;
@@ -113,10 +119,22 @@ export interface WorldOptions {
   stickerSeparatePauseMs?: number;
   bubbleSplitPauseMs?: number;
   stickerFetcher?: typeof fetch;
+  /** Optional media download fetcher injection for offline testing. */
+  mediaFetcher?: typeof fetch;
 }
 
-type SendHandler = (...args:Parameters<Parameters<typeof replyTool>[0]>)=>
-  Promise<ToolOutcome & {delivery?:'accepted'|'unknown'|'partial'}>;
+type SendHandler = (
+  turn: string,
+  text: string,
+  signal?: AbortSignal,
+  sticker?: Mood,
+  stickerFolder?: string,
+  attachments?: string[],
+) => Promise<ToolOutcome & {
+  delivery?: 'accepted' | 'unknown' | 'partial' | 'rejected';
+  messageId?: string;
+  items?: UnitDeliveryResult[];
+}>;
 type SkipHandler = Parameters<typeof skipTool>[0];
 type SummaryHandler = Parameters<typeof summaryTool>[0];
 type SearchHandler = Parameters<typeof searchTool>[0];
@@ -128,6 +146,221 @@ function sceneLimitsOf(cfg: QQMoteConfigSection): SceneLimits {
   } catch {
     return {};
   }
+}
+
+export type TurnImageSlotSourceStatus =
+  | 'ready'
+  | 'no_source'
+  | 'mixed_reply_and_image'
+  | 'multi_message'
+  | 'unsupported_combo'
+  | 'quote_unavailable'
+  | 'indirect_or_empty_quote'
+  | 'source_truncated'
+  | 'too_many_images'
+  | 'ambient_disallowed';
+
+export type ResolvedTurnImageSlots =
+  | {
+      status: 'ready';
+      sourceKind: 'current' | 'quoted';
+      sourceMsgId: string;
+      totalSlots: number;
+      slots: readonly LineImageSlot[];
+    }
+  | {
+      status: Exclude<TurnImageSlotSourceStatus, 'ready'>;
+      totalSlots: number;
+      reason: string;
+    };
+
+/**
+ * Pure single-source image slot resolver for the current turn.
+ * Accepts ONLY:
+ *  1. The current message when it has ordinary images and no reply quote.
+ *  2. A text/mention-only direct reply to a single readable message with ordinary images.
+ * Rejects mixed reply+image, multi-message splits, forwards, indirect/empty/recalled/truncated quotes, >4 images, and ambient turns.
+ */
+export function resolveTurnImageSlotSource(params: {
+  isAmbient: boolean;
+  rawLine: Line;
+  linkedLines: readonly Line[];
+  findQuotedLine: (replyId: string) => { line?: Line; recalled?: boolean; permitted?: boolean };
+}): ResolvedTurnImageSlots {
+  const { isAmbient, rawLine, linkedLines, findQuotedLine } = params;
+  if (isAmbient) {
+    return { status: 'ambient_disallowed', totalSlots: 0, reason: '旁听回合不开放参考图读取。' };
+  }
+
+  if (linkedLines.length > 1) {
+    const otherLines = linkedLines.filter(l => l.id !== rawLine.id);
+    const otherHasImage = otherLines.some(l => (l.totalOrdinaryImages ?? 0) > 0);
+    const anyHasReply = linkedLines.some(l => Boolean(l.reply));
+    const anyHasImage = linkedLines.some(l => (l.totalOrdinaryImages ?? 0) > 0);
+    if (otherHasImage || (anyHasReply && anyHasImage)) {
+      return {
+        status: 'multi_message',
+        totalSlots: 0,
+        reason: '不支持将参考图拆成多条消息发送，请把所有参考图放在同一条消息里重发，或直接回复那条带图消息。',
+      };
+    }
+  }
+
+  if (rawLine.forwards?.length) {
+    return {
+      status: 'unsupported_combo',
+      totalSlots: 0,
+      reason: '不支持从合并转发消息中读取参考图，请把图片放在同一条普通消息里发送。',
+    };
+  }
+
+  const currentCount = rawLine.totalOrdinaryImages ?? 0;
+  if (currentCount > 0 && rawLine.reply) {
+    return {
+      status: 'mixed_reply_and_image',
+      totalSlots: 0,
+      reason: '不支持在引用回复的同时附带新图片；请把所有参考图放在同一条消息里发送，或仅用文字直接回复那条带图消息。',
+    };
+  }
+
+  let sourceKind: 'current' | 'quoted';
+  let sourceLine: Line;
+  if (currentCount > 0) {
+    sourceKind = 'current';
+    sourceLine = rawLine;
+  } else if (rawLine.reply) {
+    if ((rawLine.media?.length ?? 0) > 0 || (rawLine.forwards?.length ?? 0) > 0) {
+      return {
+        status: 'unsupported_combo',
+        totalSlots: 0,
+        reason: '直接回复有图消息时，本条消息只能包含文字和提及，请勿混入其他媒体或转发。',
+      };
+    }
+    const quoted = findQuotedLine(rawLine.reply);
+    if (
+      quoted.permitted === false
+      || quoted.recalled
+      || !quoted.line
+      || quoted.line.ignored
+      || quoted.line.archivedMedia
+      || quoted.line.forwards?.length
+    ) {
+      return {
+        status: 'quote_unavailable',
+        totalSlots: 0,
+        reason: '引用的原消息已撤回、不可读或内容不完整，请把需要的参考图放在同一条消息里重发。',
+      };
+    }
+    if ((quoted.line.totalOrdinaryImages ?? 0) === 0) {
+      return {
+        status: 'indirect_or_empty_quote',
+        totalSlots: 0,
+        reason: '被直接回复的那条消息里没有普通图片（不支持间接引用或追溯历史），请直接回复带图消息或同条重发。',
+      };
+    }
+    sourceKind = 'quoted';
+    sourceLine = quoted.line;
+  } else {
+    return {
+      status: 'no_source',
+      totalSlots: 0,
+      reason: '当前消息没有可用的参考图；请把所有参考图放在同一条消息里配文字发送，或直接回复那条带图消息。',
+    };
+  }
+
+  if (sourceLine.imageSlotsTruncated) {
+    return {
+      status: 'source_truncated',
+      totalSlots: 0,
+      reason: '原消息内容被截断，无法确认图片准确编号，请精简后把参考图放在同一条消息里重发。',
+    };
+  }
+
+  const totalSlots = sourceLine.totalOrdinaryImages ?? 0;
+  if (totalSlots > MAX_ATTACHMENTS) {
+    return {
+      status: 'too_many_images',
+      totalSlots,
+      reason: `单条消息最多支持 ${MAX_ATTACHMENTS} 张图片，当前有 ${totalSlots} 张，请精简到 ${MAX_ATTACHMENTS} 张以内后重发。`,
+    };
+  }
+
+  return {
+    status: 'ready',
+    sourceKind,
+    sourceMsgId: sourceLine.id,
+    totalSlots,
+    slots: sourceLine.imageSlots ?? [],
+  };
+}
+
+interface TurnImageSlotState {
+  resolved: ResolvedTurnImageSlots;
+  sourceRecalled?: boolean;
+  capturedRawByUrl: Map<string, RawMediaCaptureEntry>;
+  budget: { left: number };
+  signal: AbortSignal;
+}
+
+interface LiveTurnOrigin {
+  account: string;
+  conversationKind: 'group' | 'dm';
+  realConversationId: string;
+  opaqueConversationId: string;
+  realActorId: string;
+  opaqueActorId: string;
+  realTriggerMsgId: string;
+  opaqueTriggerId: string;
+  isRoomAdmin: boolean;
+  recalled?: boolean;
+  limits: ChatLimits;
+  /** Optional plain trigger message text of this turn only (no quoted body, no history). */
+  triggerText?: string;
+  /** Ephemeral turn-only image slot state; never attached to long-lived messageOrigins. */
+  imageSlotState?: TurnImageSlotState;
+}
+
+const MAX_TRIGGER_PLAIN_TEXT_CHARS = 1200;
+
+/**
+ * Extract plain user-typed trigger text for the current non-ambient turn only.
+ * Never includes quoted message body, prior history lines, or passerby messages.
+ * Mention objects are mapped to @label or @提及 (never raw platform account IDs).
+ */
+export function extractTrustedTriggerPlainText(
+  lines: readonly Line[],
+  people?: ReadonlyArray<{ id?: string; accountId?: string; label?: string }>,
+): string | undefined {
+  if (!lines.length) return undefined;
+  const labelById = new Map<string, string>();
+  if (people) {
+    for (const p of people) {
+      const lbl = typeof p.label === 'string' && p.label.trim() ? p.label.trim() : '';
+      if (!lbl) continue;
+      if (p.id) labelById.set(p.id, lbl);
+      if (p.accountId) labelById.set(p.accountId, lbl);
+    }
+  }
+  const rows: string[] = [];
+  for (const row of lines) {
+    const pieces: string[] = [];
+    for (const part of row.parts) {
+      if (typeof part === 'string') {
+        pieces.push(part);
+      } else if (part && typeof part === 'object' && typeof part.at === 'string') {
+        const lbl = labelById.get(part.at);
+        pieces.push(lbl ? `@${lbl}` : '@提及');
+      }
+    }
+    const joined = pieces.join('').trim();
+    if (joined) rows.push(joined);
+  }
+  const full = rows.join('\n').trim();
+  if (!full) return undefined;
+  const chars = Array.from(full);
+  return chars.length > MAX_TRIGGER_PLAIN_TEXT_CHARS
+    ? chars.slice(0, MAX_TRIGGER_PLAIN_TEXT_CHARS).join('')
+    : full;
 }
 
 interface SingleShared {
@@ -154,6 +387,7 @@ interface SingleShared {
   stealer: StickerStealer;
   stickerSeparatePauseMs: number;
   bubbleSplitPauseMs?: number;
+  mediaFetcher?: typeof fetch;
   notices: NoticeCooldown;
   digestSupported: boolean;
   warmSlotSupported: boolean;
@@ -162,6 +396,8 @@ interface SingleShared {
   skips: Map<string, SkipHandler>;
   summaries: Map<string, SummaryHandler>;
   searches: Map<string, SearchHandler>;
+  turnOrigins: Map<string, LiveTurnOrigin>;
+  messageOrigins: Map<string, LiveTurnOrigin>;
   lastFailure: number;
   previousCursor: number;
   drainPromise?: Promise<void>;
@@ -172,6 +408,7 @@ interface SingleShared {
   ensureDrained(): Promise<void>;
   maybeScheduleDigest(groupId: string, scope: string): void;
   scopeLabel(kind: 'group' | 'dm', id: string): string;
+  deliveryBindings?: DeliveryBindingsStore;
 }
 
 function bucket(s:SingleShared,scope:string) {
@@ -370,6 +607,76 @@ class GroupChannel implements Lane {
   setBackoff(active: boolean) { if (this.limits) this.limits.backoff = active; }
   reset() { this.limits?.reset(); }
   clearEchoes() { this.echoes?.clear(); }
+  proactiveLimits(): ChatLimits { return this.getLimits(); }
+  markProactivePending(outgoing: string, raw: string, at = Date.now()): void {
+    try { this.echoes?.markPair(outgoing, raw, at); } catch { /* ignore */ }
+  }
+  recordProactiveConfirmed(outgoing: string, raw: string, sentAt: number, msgId: string, hasImage = false, confirmedAt = Date.now()): void {
+    if (!msgId) return;
+    try { this.echoes?.markPair(outgoing, raw, sentAt, msgId); } catch { /* ignore */ }
+    this.sent.delete(msgId);
+    this.sent.set(msgId, confirmedAt);
+    if (this.sent.size > 500) this.sent.delete(this.sent.keys().next().value!);
+    const botLine: Line = {
+      id: msgId, sender: this.s.self, label: '你', atMs: Math.floor(confirmedAt / 1000) * 1000,
+      parts: hasImage ? [raw, '[表情]'] : [raw], called: false, bot: true, mention: false, intact: !hasImage,
+    };
+    const buffer = this.buffer ??= new SceneBuffer(this.s.ctx.timezone, this.s.sceneLimits);
+    buffer.acceptBotEcho(botLine, confirmedAt);
+    this.s.chat?.observe(this.scope, msgId);
+    if (this.s.ctx.cfg.archive?.enabled) {
+      try { this.s.archive.appendMessage(bucket(this.s, this.scope), this.group, botLine); } catch { /* ignore */ }
+    }
+  }
+  recordProactiveStickerConfirmed(msgId: string, confirmedAt = Date.now()): void {
+    if (!msgId) return;
+    this.sent.delete(msgId);
+    this.sent.set(msgId, confirmedAt);
+    if (this.sent.size > 500) this.sent.delete(this.sent.keys().next().value!);
+    this.buffer?.remove(msgId);
+    this.s.chat?.observe(this.scope, msgId);
+  }
+  markDeliveryTextPending(text: string, at = Date.now()): void {
+    const clean = text.trim();
+    if (!clean) return;
+    try { this.echoes?.markPair(clean, clean, at); } catch { /* ignore */ }
+  }
+  recordDeliveryTextConfirmed(text: string, sentAt: number, msgId: string, confirmedAt = Date.now()): void {
+    const clean = text.trim();
+    if (!msgId) return;
+    if (clean) {
+      try { this.echoes?.markPair(clean, clean, sentAt, msgId); } catch { /* ignore */ }
+    }
+    this.sent.delete(msgId);
+    this.sent.set(msgId, confirmedAt);
+    if (this.sent.size > 500) this.sent.delete(this.sent.keys().next().value!);
+    if (clean) {
+      const botLine: Line = {
+        id: msgId, sender: this.s.self, label: '你', atMs: Math.floor(confirmedAt / 1000) * 1000,
+        parts: [clean], called: false, bot: true, mention: false, intact: true,
+      };
+      const buffer = this.buffer ??= new SceneBuffer(this.s.ctx.timezone, this.s.sceneLimits);
+      buffer.acceptBotEcho(botLine, confirmedAt);
+      this.s.chat?.observe(this.scope, msgId);
+      if (this.s.ctx.cfg.archive?.enabled) {
+        try { this.s.archive.appendMessage(bucket(this.s, this.scope), this.group, botLine); } catch { /* ignore */ }
+      }
+    }
+  }
+  recordDeliveryMediaConfirmed(msgId: string, kind: 'image' | 'audio' | 'video' | 'file', confirmedAt = Date.now()): void {
+    if (!msgId) return;
+    const label = kind === 'image' ? '[图片]' : kind === 'audio' ? '[语音]' : kind === 'video' ? '[视频]' : '[文件]';
+    this.sent.delete(msgId);
+    this.sent.set(msgId, confirmedAt);
+    if (this.sent.size > 500) this.sent.delete(this.sent.keys().next().value!);
+    try { this.echoes?.mark(label, confirmedAt, msgId); } catch { /* ignore */ }
+    this.s.chat?.observe(this.scope, msgId);
+    const buffer = this.buffer ??= new SceneBuffer(this.s.ctx.timezone, this.s.sceneLimits);
+    buffer.acceptBotEcho({
+      id: msgId, sender: this.s.self, label: '你', atMs: Math.floor(confirmedAt / 1000) * 1000,
+      parts: [label], called: false, bot: true, mention: false, intact: false,
+    }, confirmedAt);
+  }
   discardHistory() {
     this.burst.cancel();
     this.clearAmbientTimer();
@@ -484,6 +791,21 @@ class GroupChannel implements Lane {
     if (this.s.chat?.has('invalidate-message')) {
       void this.s.chat.invalidate('group', this.scope, rawMsgId);
     }
+    this.s.deliveryBindings?.markMessageRecalled(this.group, rawMsgId, 'group');
+    const opTrigger = opaqueId(this.scope, `message:${rawMsgId}`);
+    const originEntry = this.s.messageOrigins.get(`${this.scope}:${opTrigger}`);
+    if (originEntry) originEntry.recalled = true;
+    for (const live of this.s.turnOrigins.values()) {
+      if (live.opaqueConversationId !== this.scope) continue;
+      if (live.opaqueTriggerId === opTrigger) live.recalled = true;
+      if (live.imageSlotState?.resolved.status === 'ready' && live.imageSlotState.resolved.sourceMsgId === rawMsgId) {
+        live.imageSlotState.sourceRecalled = true;
+      }
+    }
+    if (this.s.chat?.supportsRoomPolicy) {
+      const ep = this.s.deliveryBindings?.getIdentityEpoch(this.s.self, this.group) ?? 1;
+      void this.s.chat.notifyMessageRevoked(opTrigger, { conversationKind: 'group', opaqueConvId: this.scope, identityEpoch: ep });
+    }
     return Boolean(q1 || q2 || removed);
   }
 
@@ -495,7 +817,10 @@ class GroupChannel implements Lane {
       isDm: false, timezone: ctx.timezone,
     });
     const at = Date.now();
-    if (!this.listening() || !limits.claimSend(at)) return false;
+    const normalReserve = this.s.chat?.supportsDeferredDelivery && this.s.deliveryBindings?.hasActiveBindingsInRoom('group', this.group, at)
+      ? (ctx.cfg.policy?.deliveryReserve ?? 1)
+      : 0;
+    if (!this.listening() || !limits.claimSend(at, { priority: 'normal', deliveryReserve: normalReserve })) return false;
     try { this.echoes?.markPair(outgoing, bodyText, at); } catch { return false; }
     const receipt = await driver.send(this.group, undefined, outgoing, undefined, undefined, mentionUser);
     if (receipt.kind !== 'confirmed') return false;
@@ -791,8 +1116,38 @@ class GroupChannel implements Lane {
             },
         );
         if (!view || !active()) return;
+        const turnImageSlots = resolveTurnImageSlotSource({
+          isAmbient: false,
+          rawLine: expanded.line,
+          linkedLines: req.turnLines ?? req.linked,
+          findQuotedLine: (replyId) => {
+            if (this.s.chat?.fenced && !this.s.chat.permitted(this.scope, replyId)) {
+              return { permitted: false };
+            }
+            const opQuote = opaqueId(this.scope, `message:${replyId}`);
+            const recalled = this.s.messageOrigins.get(`${this.scope}:${opQuote}`)?.recalled === true;
+            if (recalled) return { recalled: true };
+            const histHit = expanded.history.find(r => r.id === replyId);
+            const bufHit = buffer.find(replyId);
+            const found = (histHit && !histHit.archivedMedia ? histHit : undefined)
+              ?? (bufHit && !bufHit.archivedMedia ? bufHit : undefined)
+              ?? histHit
+              ?? bufHit;
+            return { line: found, permitted: true };
+          },
+        });
+        const capturedRawByUrl = new Map<string, RawMediaCaptureEntry>();
+        const sharedByteBudget = { left: MAX_BYTES };
+        const captureUrls = turnImageSlots.status === 'ready'
+          ? new Set(turnImageSlots.slots.map(s => s.url).filter(Boolean))
+          : undefined;
         const blobs = cfg.media.enabled && !liveOnly
-          ? await attachments(view.rows, host.modelFacts, signal, { scope: this.scope, cache: this.s.mediaCache })
+          ? await attachments(view.rows, host.modelFacts, signal, {
+              scope: this.scope,
+              cache: this.s.mediaCache,
+              ...(this.s.mediaFetcher ? { request: this.s.mediaFetcher } : {}),
+              ...(captureUrls ? { captureUrls, capturedRawByUrl, sharedByteBudget } : {}),
+            })
           : [];
         includesMedia = cfg.media.enabled && blobs.length > 0;
         const delivered = deliveredMediaIds(view.rows, blobs);
@@ -832,10 +1187,37 @@ class GroupChannel implements Lane {
         rememberKey(this.recent, triggerKey);
         this.s.recent.set(this.scope, this.recent);
         const target = Object.freeze({ group: this.group, self, message: line.id, turn: attemptTurn, cursor: event.cursor, run: event.run });
+        const triggerActorObj = view.scene.people.find(p => p.ref === view.scene.actor);
+        const grpTriggerText = reason === 'ambient'
+          ? undefined
+          : extractTrustedTriggerPlainText(req.turnLines ?? [expanded.line], view.scene.people);
+        const liveOrigin: LiveTurnOrigin = {
+          account: self,
+          conversationKind: 'group',
+          realConversationId: this.group,
+          opaqueConversationId: this.scope,
+          realActorId: line.sender,
+          opaqueActorId: triggerActorObj?.accountId ?? triggerActorObj?.id ?? '',
+          realTriggerMsgId: line.id,
+          opaqueTriggerId: triggerKey,
+          isRoomAdmin: line.senderRole === 'owner' || line.senderRole === 'admin',
+          limits,
+          ...(grpTriggerText ? { triggerText: grpTriggerText } : {}),
+        };
+        const msgOriginSnapshot: LiveTurnOrigin = { ...liveOrigin };
+        liveOrigin.imageSlotState = {
+          resolved: turnImageSlots,
+          capturedRawByUrl,
+          budget: sharedByteBudget,
+          signal,
+        };
+        this.s.turnOrigins.set(attemptTurn, liveOrigin);
+        this.s.messageOrigins.set(`${this.scope}:${triggerKey}`, msgOriginSnapshot);
+        if (this.s.messageOrigins.size > 8192) this.s.messageOrigins.delete(this.s.messageOrigins.keys().next().value!);
         let used = false;
         let currentTrace: Summary | undefined;
         let sentMsgId: string | undefined;
-        routes.set(attemptTurn, async (provided, text, cancel, sticker, stickerFolder) => {
+        routes.set(attemptTurn, async (provided, text, cancel, sticker, stickerFolder, attachRefs) => {
           if (used || !active() || cancel?.aborted || provided !== target.turn || this.s.self !== target.self || !currentTrace) {
             return failed('现场失效或已使用');
           }
@@ -845,6 +1227,7 @@ class GroupChannel implements Lane {
           used = true;
           const dayKey = stickerDayKey(ctx.timezone);
           if (this.stickerDay.key !== dayKey) this.stickerDay = { key: dayKey, count: 0 };
+          const wantsAttachments = Boolean(attachRefs?.length && this.s.chat?.supportsAttachments);
           const { image, deliveryMode, skipReason } = resolveStickerSend(
             ctx.botDir, cfg.stickers, this.textNeeded, limits.allowsSticker(Date.now()),
             sticker, `${triggerPlainText}\n${bodyText}`, this.recentStickers, this.stickerDay.count, stickerFolder, this.s.stickers,
@@ -865,7 +1248,10 @@ class GroupChannel implements Lane {
             currentTrace.rejectReason = 'cancelled';
             return failed('未发送：现场已取消或失效');
           }
-          const reservation = limits.reserveSend(want, Date.now());
+          const normalReserve = this.s.chat?.supportsDeferredDelivery && this.s.deliveryBindings?.hasActiveBindingsInRoom('group', this.group)
+            ? (ctx.cfg.policy?.deliveryReserve ?? 1)
+            : 0;
+          const reservation = limits.reserveSend(want, Date.now(), { priority: 'normal', deliveryReserve: normalReserve });
           if (!reservation.ok) {
             currentTrace.state = 'rejected';
             currentTrace.rejectReason = blockToRejectReason(reservation.reason);
@@ -1120,8 +1506,66 @@ class GroupChannel implements Lane {
               });
             }
             if (active() && !hasDeliveredImage && this.textNeeded) this.textNeeded--;
+            let attachItems: UnitDeliveryResult[] | undefined;
+            let attachOverall: 'accepted' | 'partial' | 'rejected' | 'unknown' | 'skipped' | undefined;
+            if (wantsAttachments && attachRefs?.length && this.s.chat) {
+              const units: MediaUnitInput[] = [];
+              for (let i = 0; i < attachRefs.length; i++) {
+                const ref = attachRefs[i];
+                const art = await this.s.chat.resolveArtifact(this.s.chat.proof().session, 'group', this.scope, ref);
+                if (!art.ok) {
+                  return { delivery: 'partial', messageId: sentMsgId, text: `正文已发，附件 ${ref} 授权校验失败：${art.error}` };
+                }
+                units.push({ unitId: `u_${i + 1}`, artifactId: art.artifactId, kind: art.mediaKind, name: art.name, mime: art.mime, bytes: art.bytes, ...(art.preserveCustomMetadata ? { preserveCustomMetadata: true } : {}) });
+              }
+              if (units.length) {
+                const sentMedia = await sendMediaUnits({
+                  driver,
+                  transport: {
+                    mode: ctx.cfg.mediaTransport?.mode ?? 'base64_ws',
+                    sharedUploadDir: ctx.cfg.mediaTransport?.sharedUploadDir,
+                    remoteUploadPrefix: ctx.cfg.mediaTransport?.remoteUploadPrefix,
+                    nativeAudio: ctx.cfg.mediaTransport?.nativeAudio,
+                    nativeVideo: ctx.cfg.mediaTransport?.nativeVideo,
+                    allowDowngradeToFile: ctx.cfg.mediaTransport?.allowDowngradeToFile,
+                    isRemoteEndpoint: ctx.cfg.mediaTransport?.isRemoteEndpoint,
+                  },
+                  targetKind: 'group',
+                  targetId: this.group,
+                  units,
+                  replyTo: sentMsgId,
+                  signal: sendSignal,
+                  checkBeforeSend: () => active() ? { ok: true } : { ok: false, reason: '现场已失效' },
+                  acquireSendSlot: () => {
+                    const nowSlot = Date.now();
+                    const s1 = lease.beginAttempt(nowSlot);
+                    if (s1.ok) return { ok: true };
+                    const extra = limits.reserveSend(1, nowSlot, { priority: 'normal', deliveryReserve: normalReserve });
+                    if (!extra.ok) return { ok: false, reason: extra.reason };
+                    try {
+                      const s2 = extra.lease.beginAttempt(nowSlot);
+                      return s2.ok ? { ok: true } : { ok: false, reason: s2.reason };
+                    } finally {
+                      extra.lease.release();
+                    }
+                  },
+                });
+                attachItems = sentMedia.results;
+                attachOverall = sentMedia.overall;
+                for (const u of sentMedia.results) {
+                  if (u.status === 'accepted' && u.messageId) {
+                    this.recordDeliveryMediaConfirmed(u.messageId, u.kind, Date.now());
+                  }
+                }
+              }
+            }
+            const finalDelivery = (attachOverall && attachOverall !== 'accepted')
+              ? (attachOverall === 'unknown' ? 'unknown' : 'partial')
+              : (separateMode && !separateDelivered ? 'partial' : 'accepted');
             return {
-              delivery: separateMode && !separateDelivered ? 'partial' : 'accepted',
+              delivery: finalDelivery,
+              ...(sentMsgId ? { messageId: sentMsgId } : {}),
+              ...(attachItems ? { items: attachItems } : {}),
               text: sendReceiptText(
                 hasDeliveredImage ? effectiveImage : undefined,
                 sticker,
@@ -1191,6 +1635,8 @@ class GroupChannel implements Lane {
             },
           });
         } finally {
+          capturedRawByUrl.clear();
+          this.s.turnOrigins.delete(attemptTurn);
           routes.delete(attemptTurn);
           skips.delete(attemptTurn);
           summaries.delete(attemptTurn);
@@ -1268,6 +1714,20 @@ class GroupChannel implements Lane {
       }
       rememberKey(this.recent, triggerKey);
       this.s.recent.set(this.scope, this.recent);
+      const triggerActorObj = view.scene.people.find(p => p.ref === view.scene.actor);
+      const ambientOrigin: LiveTurnOrigin = {
+        account: self,
+        conversationKind: 'group',
+        realConversationId: this.group,
+        opaqueConversationId: this.scope,
+        realActorId: line.sender,
+        opaqueActorId: triggerActorObj?.accountId ?? triggerActorObj?.id ?? '',
+        realTriggerMsgId: line.id,
+        opaqueTriggerId: triggerKey,
+        isRoomAdmin: line.senderRole === 'owner' || line.senderRole === 'admin',
+        limits,
+      };
+      this.s.turnOrigins.set(turn, ambientOrigin);
       const target = Object.freeze({ group: this.group, self, turn });
       let used = false;
       let currentTrace: Summary | undefined;
@@ -1287,7 +1747,10 @@ class GroupChannel implements Lane {
           currentTrace.rejectReason = 'cancelled';
           return failed('未发送：现场已取消或失效');
         }
-        const reservation = limits.reserveSend(1, Date.now());
+        const normalReserve = this.s.chat?.supportsDeferredDelivery && this.s.deliveryBindings?.hasActiveBindingsInRoom('group', this.group)
+          ? (ctx.cfg.policy?.deliveryReserve ?? 1)
+          : 0;
+        const reservation = limits.reserveSend(1, Date.now(), { priority: 'normal', deliveryReserve: normalReserve });
         if (!reservation.ok) {
           currentTrace.state = 'rejected';
           currentTrace.rejectReason = blockToRejectReason(reservation.reason);
@@ -1379,6 +1842,7 @@ class GroupChannel implements Lane {
     } finally {
       routes.delete(turn);
       skips.delete(turn);
+      this.s.turnOrigins.delete(turn);
       budget.settle(turn);
     }
   }
@@ -1435,6 +1899,68 @@ class DmChannel {
   setBackoff(active: boolean) { if (this.limits) this.limits.backoff = active; }
   reset() { this.limits?.reset(); }
   clearEchoes() { this.echoes?.clear(); }
+  proactiveLimits(): ChatLimits { return this.getLimits(); }
+  markProactivePending(outgoing: string, raw: string, at = Date.now()): void {
+    try { this.echoes?.markPair(outgoing, raw, at); } catch { /* ignore */ }
+  }
+  recordProactiveConfirmed(outgoing: string, raw: string, sentAt: number, msgId: string, hasImage = false, confirmedAt = Date.now()): void {
+    if (!msgId) return;
+    try { this.echoes?.markPair(outgoing, raw, sentAt, msgId); } catch { /* ignore */ }
+    this.sent.delete(msgId);
+    this.sent.set(msgId, confirmedAt);
+    if (this.sent.size > 500) this.sent.delete(this.sent.keys().next().value!);
+    const buffer = this.buffer ??= new SceneBuffer(this.s.ctx.timezone, this.s.sceneLimits, 'dm');
+    buffer.acceptBotEcho({
+      id: msgId, sender: this.s.self, label: '你', atMs: Math.floor(confirmedAt / 1000) * 1000,
+      parts: hasImage ? [raw, '[表情]'] : [raw], called: false, bot: true, mention: false, intact: !hasImage,
+    }, confirmedAt);
+    this.s.chat?.observe(this.scope, msgId);
+  }
+  recordProactiveStickerConfirmed(msgId: string, confirmedAt = Date.now()): void {
+    if (!msgId) return;
+    this.sent.delete(msgId);
+    this.sent.set(msgId, confirmedAt);
+    if (this.sent.size > 500) this.sent.delete(this.sent.keys().next().value!);
+    this.buffer?.remove(msgId);
+    this.s.chat?.observe(this.scope, msgId);
+  }
+  markDeliveryTextPending(text: string, at = Date.now()): void {
+    const clean = text.trim();
+    if (!clean) return;
+    try { this.echoes?.markPair(clean, clean, at); } catch { /* ignore */ }
+  }
+  recordDeliveryTextConfirmed(text: string, sentAt: number, msgId: string, confirmedAt = Date.now()): void {
+    const clean = text.trim();
+    if (!msgId) return;
+    if (clean) {
+      try { this.echoes?.markPair(clean, clean, sentAt, msgId); } catch { /* ignore */ }
+    }
+    this.sent.delete(msgId);
+    this.sent.set(msgId, confirmedAt);
+    if (this.sent.size > 500) this.sent.delete(this.sent.keys().next().value!);
+    if (clean) {
+      const buffer = this.buffer ??= new SceneBuffer(this.s.ctx.timezone, this.s.sceneLimits);
+      buffer.acceptBotEcho({
+        id: msgId, sender: this.s.self, label: '你', atMs: Math.floor(confirmedAt / 1000) * 1000,
+        parts: [clean], called: false, bot: true, mention: false, intact: true,
+      }, confirmedAt);
+      this.s.chat?.observe(this.scope, msgId);
+    }
+  }
+  recordDeliveryMediaConfirmed(msgId: string, kind: 'image' | 'audio' | 'video' | 'file', confirmedAt = Date.now()): void {
+    if (!msgId) return;
+    const label = kind === 'image' ? '[图片]' : kind === 'audio' ? '[语音]' : kind === 'video' ? '[视频]' : '[文件]';
+    this.sent.delete(msgId);
+    this.sent.set(msgId, confirmedAt);
+    if (this.sent.size > 500) this.sent.delete(this.sent.keys().next().value!);
+    try { this.echoes?.mark(label, confirmedAt, msgId); } catch { /* ignore */ }
+    this.s.chat?.observe(this.scope, msgId);
+    const buffer = this.buffer ??= new SceneBuffer(this.s.ctx.timezone, this.s.sceneLimits);
+    buffer.acceptBotEcho({
+      id: msgId, sender: this.s.self, label: '你', atMs: Math.floor(confirmedAt / 1000) * 1000,
+      parts: [label], called: false, bot: true, mention: false, intact: false,
+    }, confirmedAt);
+  }
 
   async suspend(opts?: SuspendOptions) {
     this.limits?.releaseReservations();
@@ -1509,6 +2035,16 @@ class DmChannel {
     if (this.s.chat?.has('invalidate-message')) {
       void this.s.chat.invalidate('dm', this.scope, rawMsgId);
     }
+    const opTrigger = opaqueId(this.scope, `message:${rawMsgId}`);
+    const originEntry = this.s.messageOrigins.get(`${this.scope}:${opTrigger}`);
+    if (originEntry) originEntry.recalled = true;
+    for (const live of this.s.turnOrigins.values()) {
+      if (live.opaqueConversationId !== this.scope) continue;
+      if (live.opaqueTriggerId === opTrigger) live.recalled = true;
+      if (live.imageSlotState?.resolved.status === 'ready' && live.imageSlotState.resolved.sourceMsgId === rawMsgId) {
+        live.imageSlotState.sourceRecalled = true;
+      }
+    }
     return Boolean(q || removed);
   }
 
@@ -1527,7 +2063,10 @@ class DmChannel {
         isDm: true, timezone: ctx.timezone,
       });
       const at = Date.now();
-      if (!this.listening() || !limits.claimSend(at)) return;
+      const normalReserve = this.s.chat?.supportsDeferredDelivery && this.s.deliveryBindings?.hasActiveBindingsInRoom('dm', this.peer, at)
+        ? (ctx.cfg.policy?.deliveryReserve ?? 1)
+        : 0;
+      if (!this.listening() || !limits.claimSend(at, { priority: 'normal', deliveryReserve: normalReserve })) return;
       try { this.echoes?.markPair(outgoing, bodyText, at); } catch { return; }
       const receipt = await driver.sendPrivate(this.peer, outgoing);
       if (receipt.kind !== 'confirmed') return;
@@ -1650,8 +2189,38 @@ class DmChannel {
             },
         );
         if (!view || !active()) return;
+        const dmImageSlots = resolveTurnImageSlotSource({
+          isAmbient: false,
+          rawLine: expanded.line,
+          linkedLines: [expanded.line],
+          findQuotedLine: (replyId) => {
+            if (this.s.chat?.fenced && !this.s.chat.permitted(this.scope, replyId)) {
+              return { permitted: false };
+            }
+            const opQuote = opaqueId(this.scope, `message:${replyId}`);
+            const recalled = this.s.messageOrigins.get(`${this.scope}:${opQuote}`)?.recalled === true;
+            if (recalled) return { recalled: true };
+            const histHit = expanded.history.find(r => r.id === replyId);
+            const bufHit = buffer.find(replyId);
+            const found = (histHit && !histHit.archivedMedia ? histHit : undefined)
+              ?? (bufHit && !bufHit.archivedMedia ? bufHit : undefined)
+              ?? histHit
+              ?? bufHit;
+            return { line: found, permitted: true };
+          },
+        });
+        const dmCapturedRawByUrl = new Map<string, RawMediaCaptureEntry>();
+        const dmSharedByteBudget = { left: MAX_BYTES };
+        const dmCaptureUrls = dmImageSlots.status === 'ready'
+          ? new Set(dmImageSlots.slots.map(s => s.url).filter(Boolean))
+          : undefined;
         const blobs = cfg.media.enabled && !liveOnly
-          ? await attachments(view.rows, host.modelFacts, signal, { scope: this.scope, cache: this.s.mediaCache })
+          ? await attachments(view.rows, host.modelFacts, signal, {
+              scope: this.scope,
+              cache: this.s.mediaCache,
+              ...(this.s.mediaFetcher ? { request: this.s.mediaFetcher } : {}),
+              ...(dmCaptureUrls ? { captureUrls: dmCaptureUrls, capturedRawByUrl: dmCapturedRawByUrl, sharedByteBudget: dmSharedByteBudget } : {}),
+            })
           : [];
         includesMedia = cfg.media.enabled && blobs.length > 0;
         if (!active() || (!attempt && !line.noReplyQuote && !buffer.count(Date.now()))) return;
@@ -1679,10 +2248,35 @@ class DmChannel {
         rememberKey(this.recent, triggerKey);
         this.s.recent.set(this.scope, this.recent);
         const target = Object.freeze({ peer: this.peer, self, turn: attemptTurn });
+        const dmActorObj = view.scene.people.find(p => p.ref === view.scene.actor);
+        const dmTriggerText = extractTrustedTriggerPlainText([expanded.line], view.scene.people);
+        const dmOrigin: LiveTurnOrigin = {
+          account: self,
+          conversationKind: 'dm',
+          realConversationId: this.peer,
+          opaqueConversationId: this.scope,
+          realActorId: line.sender,
+          opaqueActorId: dmActorObj?.accountId ?? dmActorObj?.id ?? '',
+          realTriggerMsgId: line.id,
+          opaqueTriggerId: triggerKey,
+          isRoomAdmin: false,
+          limits,
+          ...(dmTriggerText ? { triggerText: dmTriggerText } : {}),
+        };
+        const dmOriginSnapshot: LiveTurnOrigin = { ...dmOrigin };
+        dmOrigin.imageSlotState = {
+          resolved: dmImageSlots,
+          capturedRawByUrl: dmCapturedRawByUrl,
+          budget: dmSharedByteBudget,
+          signal,
+        };
+        this.s.turnOrigins.set(attemptTurn, dmOrigin);
+        this.s.messageOrigins.set(`${this.scope}:${triggerKey}`, dmOriginSnapshot);
+        if (this.s.messageOrigins.size > 8192) this.s.messageOrigins.delete(this.s.messageOrigins.keys().next().value!);
         let used = false;
         let currentTrace: Summary | undefined;
         let sentMsgId: string | undefined;
-        routes.set(attemptTurn, async (provided, text, cancel, sticker, stickerFolder) => {
+        routes.set(attemptTurn, async (provided, text, cancel, sticker, stickerFolder, attachRefs) => {
           if (used || !active() || cancel?.aborted || provided !== target.turn || this.s.self !== target.self || !currentTrace) {
             return failed('现场失效或已使用');
           }
@@ -1712,7 +2306,10 @@ class DmChannel {
             currentTrace.rejectReason = 'cancelled';
             return failed('未发送：现场已取消或失效');
           }
-          const reservation = limits.reserveSend(want, Date.now());
+          const normalReserve = this.s.chat?.supportsDeferredDelivery && this.s.deliveryBindings?.hasActiveBindingsInRoom('dm', this.peer)
+            ? (ctx.cfg.policy?.deliveryReserve ?? 1)
+            : 0;
+          const reservation = limits.reserveSend(want, Date.now(), { priority: 'normal', deliveryReserve: normalReserve });
           if (!reservation.ok) {
             currentTrace.state = 'rejected';
             currentTrace.rejectReason = blockToRejectReason(reservation.reason);
@@ -1946,8 +2543,65 @@ class DmChannel {
               this.s.chat?.observe(this.scope, receipt.id);
               sentMsgId = receipt.id;
             }
+            // R10: 私聊普通回复消费第 6 参数 attachRefs（公共目录 P* 与成果短引用 A*）
+            let dmAttachItems: UnitDeliveryResult[] | undefined;
+            let dmAttachOverall: 'accepted' | 'partial' | 'rejected' | 'unknown' | 'skipped' | undefined;
+            if (attachRefs?.length && this.s.chat?.supportsAttachments) {
+              const units: MediaUnitInput[] = [];
+              for (let i = 0; i < attachRefs.length; i++) {
+                const ref = attachRefs[i];
+                const art = await this.s.chat.resolveArtifact(this.s.chat.proof().session, 'dm', this.scope, ref);
+                if (!art.ok) return { delivery: 'partial', messageId: sentMsgId, text: `正文已发，附件 ${ref} 授权校验失败：${art.error}` };
+                units.push({ unitId: `dm_u_${i + 1}`, artifactId: art.artifactId, kind: art.mediaKind, name: art.name, mime: art.mime, bytes: art.bytes, ...(art.preserveCustomMetadata ? { preserveCustomMetadata: true } : {}) });
+              }
+              if (units.length) {
+                const sentMedia = await sendMediaUnits({
+                  driver,
+                  transport: {
+                    mode: ctx.cfg.mediaTransport?.mode ?? 'base64_ws',
+                    sharedUploadDir: ctx.cfg.mediaTransport?.sharedUploadDir,
+                    remoteUploadPrefix: ctx.cfg.mediaTransport?.remoteUploadPrefix,
+                    nativeAudio: ctx.cfg.mediaTransport?.nativeAudio,
+                    nativeVideo: ctx.cfg.mediaTransport?.nativeVideo,
+                    allowDowngradeToFile: ctx.cfg.mediaTransport?.allowDowngradeToFile,
+                    isRemoteEndpoint: ctx.cfg.mediaTransport?.isRemoteEndpoint,
+                  },
+                  targetKind: 'dm',
+                  targetId: this.peer,
+                  units,
+                  replyTo: sentMsgId,
+                  signal: sendSignal,
+                  checkBeforeSend: () => active() ? { ok: true } : { ok: false, reason: '现场已失效' },
+                  acquireSendSlot: () => {
+                    const nowSlot = Date.now();
+                    const s1 = lease.beginAttempt(nowSlot);
+                    if (s1.ok) return { ok: true };
+                    const extra = limits.reserveSend(1, nowSlot, { priority: 'normal', deliveryReserve: normalReserve });
+                    if (!extra.ok) return { ok: false, reason: extra.reason };
+                    try {
+                      const s2 = extra.lease.beginAttempt(nowSlot);
+                      return s2.ok ? { ok: true } : { ok: false, reason: s2.reason };
+                    } finally {
+                      extra.lease.release();
+                    }
+                  },
+                });
+                dmAttachItems = sentMedia.results;
+                dmAttachOverall = sentMedia.overall;
+                for (const u of sentMedia.results) {
+                  if (u.status === 'accepted' && u.messageId) {
+                    this.recordDeliveryMediaConfirmed(u.messageId, u.kind, Date.now());
+                  }
+                }
+              }
+            }
+            const dmFinalDelivery = (dmAttachOverall && dmAttachOverall !== 'accepted')
+              ? (dmAttachOverall === 'unknown' ? 'unknown' : 'partial')
+              : (separateMode && !separateDelivered ? 'partial' : 'accepted');
             return {
-              delivery: separateMode && !separateDelivered ? 'partial' : 'accepted',
+              delivery: dmFinalDelivery,
+              ...(sentMsgId ? { messageId: sentMsgId } : {}),
+              ...(dmAttachItems ? { items: dmAttachItems } : {}),
               text: sendReceiptText(
                 hasDeliveredImage ? effectiveImage : undefined,
                 sticker,
@@ -1982,6 +2636,8 @@ class DmChannel {
             },
           });
         } finally {
+          dmCapturedRawByUrl.clear();
+          this.s.turnOrigins.delete(attemptTurn);
           routes.delete(attemptTurn);
           skips.delete(attemptTurn);
         }
@@ -2029,8 +2685,14 @@ export class QQMoteWorld implements World {
   private state: WorldLamp['state'] = 'offline';
   private readonly groupNames = new Map<string, string>();
   private readonly friendNames = new Map<string, string>();
+  private readonly friendMeta = new Map<string, { name: string; nickname: string; remark: string }>();
   private lastGroupsRefreshAtMs = 0;
+  private lastFriendsRefreshAtMs = 0;
   private cachedFriends?: { at: number; list: Array<{ id: string; name: string; nickname: string; remark: string }> | null };
+  private readonly proactiveLimits = new Map<string, ChatLimits>();
+  private readonly proactiveRecentStickers: string[] = [];
+  private proactiveStickerDay = { key: '', count: 0 };
+  private proactiveTextNeeded = 0;
   private stopping = false;
   private disconnected = false;
   private disconnectedAtMs = 0;
@@ -2057,9 +2719,14 @@ export class QQMoteWorld implements World {
   private readonly stickerStealer: StickerStealer;
   private readonly stickerSeparatePauseMs: number;
   private readonly bubbleSplitPauseMs?: number;
+  private readonly mediaFetcher?: typeof fetch;
   private readonly notices = new NoticeCooldown();
   private lastErrorHint = '';
   private readonly archive: ArchiveStore;
+  private deliveryBindings?: DeliveryBindingsStore;
+  private beforePlatformSendHook?: (unit: MediaUnitInput) => Promise<void> | void;
+  private deliveryUnitProgressListener?: (ev: { grantId: string; phase: 'attempting' | 'settled'; unit: { unitId: string; artifactId?: string; kind: 'text' | 'image' | 'audio' | 'video' | 'file' | 'sticker'; status: 'accepted' | 'queued' | 'sending' | 'rejected' | 'unknown' | 'skipped' | 'partial'; attempts: number; messageId?: string; error?: string } }) => void;
+  setDeliveryUnitProgressListener(cb?: typeof this.deliveryUnitProgressListener): void { this.deliveryUnitProgressListener = cb; }
   private archivePruneTimer?: NodeJS.Timeout;
   private digestJob?: { groupId: string; turn: string };
   private get digestInFlightGroup() { return this.digestJob?.groupId ?? ''; }
@@ -2101,6 +2768,7 @@ export class QQMoteWorld implements World {
     this.heartbeatOpts = opts.heartbeat;
     this.stickerSeparatePauseMs = Math.max(0, opts.stickerSeparatePauseMs ?? 220);
     this.bubbleSplitPauseMs = opts.bubbleSplitPauseMs;
+    this.mediaFetcher = opts.mediaFetcher;
     this.buffer = new SceneBuffer(ctx.timezone, sceneLimitsOf(ctx.cfg));
     this.stickers = new StickerLibrary(ctx.botDir);
     this.stickerTagger = new StickerAutoTagger({
@@ -2153,23 +2821,31 @@ export class QQMoteWorld implements World {
     const stickerFolders = safeStickerConfig(this.ctx.cfg.stickers).enabled
       ? this.stickers.listActiveFolderHints()
       : [];
-    return [replyTool((turn, text, signal, sticker, stickerFolder) => {
+    const allowAttachments = Boolean(this.single?.chat?.supportsAttachments);
+    return [replyTool((turn, text, signal, sticker, stickerFolder, attachRefs) => {
       if (this.single) {
         if(this.single.chat) {
           const session=this.single;
           const ticket=session.chat!.consume(turn);
           const route=ticket && session.routes.get(ticket.turn);
           if(!route || !ticket || !session.chat!.has('stickers') && (sticker || stickerFolder)) return Promise.resolve(failed('现场失效'));
-          return route(ticket.turn,text,combineSignals(ticket.signal,signal),sticker,stickerFolder).then(r=>({
-            failed:r.failed,text:JSON.stringify({protocol:'chat-turn',v:1,delivery:r.failed?'rejected':r.delivery??'unknown'}),
+          return route(ticket.turn,text,combineSignals(ticket.signal,signal),sticker,stickerFolder,attachRefs).then(r=>({
+            failed:r.failed,
+            text:JSON.stringify({
+              protocol:'chat-turn',
+              v:1,
+              delivery:r.failed?'rejected':r.delivery??'unknown',
+              ...(session.chat!.supportsAttachments && r.messageId ? { messageId: r.messageId } : {}),
+              ...(session.chat!.supportsAttachments && r.items?.length ? { items: r.items.map(u => ({ unitId: u.unitId, ...(u.artifactId ? { artifactId: u.artifactId } : {}), kind: u.kind, status: u.status, attempts: u.attempts, ...(u.messageId ? { messageId: u.messageId } : {}), ...(u.error ? { error: u.error } : {}) })) } : {}),
+            }),
           }));
         }
         const send = this.single.routes.get(turn);
-        return send ? send(turn, text, signal, sticker, stickerFolder) : Promise.resolve(failed('未发送：没有可用现场'));
+        return send ? send(turn, text, signal, sticker, stickerFolder, attachRefs) : Promise.resolve(failed('未发送：没有可用现场'));
       }
       if (this.standardHub) return this.standardHub.reply(turn, text, signal, sticker, stickerFolder);
       return this.reply(turn, text, signal, sticker, stickerFolder);
-    }, stickerFolders), skipTool((turn, reason, signal, react, conflict) => {
+    }, stickerFolders, allowAttachments), skipTool((turn, reason, signal, react, conflict) => {
       if (this.single) {
         if(this.single.chat) turn=this.single.chat.has('skip')?this.single.chat.consume(turn)?.turn??'':'';
         const handler = this.single.skips.get(turn);
@@ -2193,7 +2869,7 @@ export class QQMoteWorld implements World {
       }
       if (this.standardHub) return this.standardHub.search(turn, opts, signal);
       return this.searchStandardArchive(turn, opts, signal);
-    })];
+    }), targetsTool((opts, signal) => this.proactiveTargets(opts, signal)), proactiveSendTool((opts, signal) => this.proactiveSend(opts, signal), stickerFolders)];
   }
 
   private async probeFork(host: WorldHost): Promise<{ maxSlots: number; digest: boolean; warmSlot: boolean; followup: boolean } | 'untrusted' | undefined> {
@@ -2362,6 +3038,9 @@ export class QQMoteWorld implements World {
     this.reconnectAttempt = 0;
     this.lastErrorHint = '';
     this.host = host;
+    if (!this.deliveryBindings) {
+      try { this.deliveryBindings = new DeliveryBindingsStore(this.ctx.dataDir); } catch { this.deliveryBindings = undefined; }
+    }
 
     this.chat=undefined;
     if(!this.branch&&!this.groupHost) {
@@ -2375,6 +3054,9 @@ export class QQMoteWorld implements World {
         return;
       }
       if(mode==='isolated') throw Error('未取得本次增强公告，已停止投递');
+    }
+    if (this.ctx.cfg.chatMode === 'isolated') {
+      throw Error('强制隔离模式下未完成 chat-turn/1 协商，已拒绝回退标准模式');
     }
     const fork = await this.probeFork(host);
     if (fork === 'untrusted') {
@@ -2465,7 +3147,7 @@ export class QQMoteWorld implements World {
       }
       this.state = 'online';
       void driver.groups().then(list => this.rememberGroupNames(list)).catch(() => undefined);
-      if (dm.enabled) {
+      if (dm.enabled || this.safeIds(dm.allowUsers).length > 0) {
         void driver.friends().then(list => this.rememberFriendNames(list)).catch(() => undefined);
       }
       host.log.info('QQ Mote 通用兼容模式已就绪', {
@@ -2511,7 +3193,34 @@ export class QQMoteWorld implements World {
         if (raw.notice_type === 'friend_recall') {
           const uid = idOf(raw.user_id);
           const mid = idOf(raw.message_id, true);
-          if (uid && mid) s.dms.get(uid)?.handleRecall(mid);
+          if (uid && mid) {
+            const dmLane = s.dms.get(uid);
+            dmLane?.handleRecall(mid);
+            this.deliveryBindings?.markMessageRecalled(uid, mid, 'dm');
+            if (dmLane) {
+              const opTrigger = opaqueId(dmLane.scope, `message:${mid}`);
+              const orig = s.messageOrigins.get(`${dmLane.scope}:${opTrigger}`);
+              if (orig) orig.recalled = true;
+              if (s.chat?.supportsRoomPolicy) {
+                const ep = this.deliveryBindings?.getIdentityEpoch(this.account) ?? 1;
+                void s.chat.notifyMessageRevoked(opTrigger, { conversationKind: 'dm', opaqueConvId: dmLane.scope, identityEpoch: ep });
+              }
+            }
+          }
+          return;
+        }
+        if (raw.notice_type === 'group_decrease') {
+          const gid = idOf(raw.group_id);
+          const uid = idOf(raw.user_id);
+          if (gid && uid) {
+            // R08: 账号自身退群/被踢推进持久房级身份代次；普通成员退群仅冻结该成员绑定
+            if (uid === s.self) {
+              this.deliveryBindings?.revokeAccountOrGroup(this.account, gid, 'bot_left_group');
+            } else {
+              this.deliveryBindings?.freezeMemberBindingsInGroup(gid, uid);
+            }
+            this.observeGroupEvent(gid, raw);
+          }
           return;
         }
         const poke = parsePokeNotice(raw, s.self);
@@ -2617,6 +3326,7 @@ export class QQMoteWorld implements World {
         stealer: this.stickerStealer,
         stickerSeparatePauseMs: this.stickerSeparatePauseMs,
         bubbleSplitPauseMs: this.bubbleSplitPauseMs,
+        ...(this.mediaFetcher ? { mediaFetcher: this.mediaFetcher } : {}),
         notices: this.notices,
         digestSupported,
         warmSlotSupported,
@@ -2625,6 +3335,8 @@ export class QQMoteWorld implements World {
         skips: new Map(),
         summaries: new Map(),
         searches: new Map(),
+        turnOrigins: new Map(),
+        messageOrigins: new Map(),
         lastFailure,
         previousCursor: host.store.latestCursor(),
         dms: new Map(),
@@ -2644,6 +3356,7 @@ export class QQMoteWorld implements World {
         scopeLabel: (kind, id) => kind === 'group'
           ? (this.groupNames.get(id) ?? id)
           : (this.friendNames.get(id) ? `私聊 · ${this.friendNames.get(id)}` : `私聊 · ${id}`),
+        deliveryBindings: this.deliveryBindings,
       };
       if(shared.chat) shared.chat.onRotate=scope=>{
         shared.queue.revoke(scope);
@@ -2679,7 +3392,7 @@ export class QQMoteWorld implements World {
         this.rememberGroupNames(list);
         this.syncScopesToBot();
       }).catch(() => { this.syncScopesToBot(); });
-      if (dm.enabled) {
+      if (dm.enabled || this.safeIds(dm.allowUsers).length > 0) {
         void driver.friends().then(list => {
           this.rememberFriendNames(list);
           this.syncScopesToBot();
@@ -2868,10 +3581,10 @@ export class QQMoteWorld implements World {
         this.rememberGroupNames(list);
         if (this.single) this.syncScopesToBot();
       }).catch(() => undefined);
-      if (this.single && this.safeDmCfg().enabled) {
+      if ((this.single || this.standardHub) && (this.safeDmCfg().enabled || this.safeIds(this.safeDmCfg().allowUsers).length > 0)) {
         void driver.friends().then(list => {
           this.rememberFriendNames(list);
-          this.syncScopesToBot();
+          if (this.single) this.syncScopesToBot();
         }).catch(() => undefined);
       }
       host.log.info(preserveContext ? 'OneBot 已自动重连（保留近期上下文）' : 'OneBot 已自动重连');
@@ -2913,6 +3626,10 @@ export class QQMoteWorld implements World {
     this.disconnected = false;
     this.disconnectedAtMs = 0;
     this.lastGroupsRefreshAtMs = 0;
+    this.lastFriendsRefreshAtMs = 0;
+    this.proactiveLimits.clear();
+    this.proactiveRecentStickers.length = 0;
+    this.proactiveTextNeeded = 0;
 
     const single = this.single;
     this.single = undefined;
@@ -2929,6 +3646,8 @@ export class QQMoteWorld implements World {
       this.driver = undefined;
       this.host = undefined;
       this.archive.close();
+      this.deliveryBindings?.close();
+      this.deliveryBindings = undefined;
       return;
     }
 
@@ -2942,6 +3661,8 @@ export class QQMoteWorld implements World {
       this.host = undefined;
       this.standardMode = false;
       this.archive.close();
+      this.deliveryBindings?.close();
+      this.deliveryBindings = undefined;
       return;
     }
 
@@ -2966,6 +3687,8 @@ export class QQMoteWorld implements World {
     this.nextPullAtMs = 0;
     this.clearedAtMs = 0;
     this.archive.close();
+    this.deliveryBindings?.close();
+    this.deliveryBindings = undefined;
   }
 
   async suspend(opts?: SuspendOptions) {
@@ -3278,7 +4001,7 @@ export class QQMoteWorld implements World {
     );
     const rawSeparate = !!image && deliveryMode === 'separate';
     if (signal?.aborted) return failed('未发送：已取消');
-    const reservation = limits.reserveSend(rawSeparate ? 2 : 1, Date.now());
+    const reservation = limits.reserveSend(rawSeparate ? 2 : 1, Date.now(), { priority: 'normal', deliveryReserve: 0 });
     if (!reservation.ok) return failed(SEND_BLOCK_TEXT[reservation.reason]);
     const { lease, granted } = reservation;
     const separateMode = rawSeparate && granted === 2;
@@ -3414,6 +4137,10 @@ export class QQMoteWorld implements World {
     } catch { return { ...AMBIENT_DEFAULTS }; }
   }
 
+  private safeProactiveCfg() {
+    return safeProactiveConfig(this.ctx.cfg.proactive);
+  }
+
   private safeArchiveCfg() {
     try { return resolveArchiveConfig(this.ctx.cfg.archive); } catch { return { ...ARCHIVE_DEFAULTS }; }
   }
@@ -3457,15 +4184,523 @@ export class QQMoteWorld implements World {
     if (changed) this.syncScopesToBot();
   }
 
-  private rememberFriendNames(friends: ReadonlyArray<{ id: string; name: string }>) {
+  private rememberFriendNames(friends: ReadonlyArray<{ id: string; name: string; nickname?: string; remark?: string }>) {
     let changed = false;
     for (const item of friends) {
-      if (item.id && item.name.trim()) {
-        if (this.friendNames.get(item.id) !== item.name) changed = true;
-        this.friendNames.set(item.id, item.name);
+      if (!item.id) continue;
+      const remark = typeof item.remark === 'string' ? item.remark.trim() : '';
+      const nickname = typeof item.nickname === 'string' ? item.nickname.trim() : '';
+      const name = item.name.trim() || remark || nickname || item.id;
+      this.friendMeta.set(item.id, { name, nickname, remark });
+      if (name && this.friendNames.get(item.id) !== name) {
+        changed = true;
+        this.friendNames.set(item.id, name);
       }
     }
+    this.lastFriendsRefreshAtMs = Date.now();
     if (changed) this.syncScopesToBot();
+  }
+
+  private isOnlineForProactive(): boolean {
+    return Boolean(this.driver && this.ctx.cfg.enabled && !this.stopping && !this.disconnected && this.state === 'online');
+  }
+
+  private hasActiveStandardGroupTurn(): boolean {
+    return Boolean(this.standardHub?.hasActiveGroupRoute() || (this.active && !this.active.isRevoked()));
+  }
+
+  private authorizedProactiveIds() {
+    const cfg = this.ctx.cfg;
+    const dm = this.safeDmCfg();
+    const proactive = this.safeProactiveCfg();
+    const configuredGroups = Array.isArray(cfg.listenGroups)
+      ? cfg.listenGroups
+      : (cfg.groupIds && cfg.groupIds.trim() ? this.safeIds(cfg.groupIds) : []);
+    const whitelistGroupIds = [...new Set([...configuredGroups, ...(this.group ? [this.group] : [])].filter(Boolean))];
+    const whitelistUserIds = this.safeIds(dm.allowUsers);
+    let groupIds: string[];
+    let userIds: string[];
+    if (proactive.filterMode === 'custom') {
+      const pickedGroups = new Set(this.safeIds(proactive.allowGroups));
+      const pickedUsers = new Set(this.safeIds(proactive.allowUsers));
+      groupIds = whitelistGroupIds.filter(id => pickedGroups.has(id));
+      userIds = whitelistUserIds.filter(id => pickedUsers.has(id));
+    } else {
+      groupIds = whitelistGroupIds;
+      userIds = whitelistUserIds;
+    }
+    return {
+      proactive,
+      dm,
+      whitelistGroupIds,
+      whitelistUserIds,
+      groupIds,
+      userIds,
+    };
+  }
+
+  private async ensureProactiveCatalog(
+    needGroups: boolean,
+    needFriends: boolean,
+    groupIds: readonly string[],
+    userIds: readonly string[],
+  ): Promise<void> {
+    const driver = this.driver;
+    if (!driver || !this.isOnlineForProactive()) return;
+    const now = Date.now();
+    const tasks: Promise<unknown>[] = [];
+    const missingGroupName = groupIds.some(id => !this.groupNames.has(id));
+    if (needGroups && groupIds.length > 0 && (missingGroupName || now - this.lastGroupsRefreshAtMs > 60_000)) {
+      this.lastGroupsRefreshAtMs = now;
+      tasks.push(driver.groups().then(list => this.rememberGroupNames(list)).catch(() => undefined));
+    }
+    const missingFriendMeta = userIds.some(id => !this.friendMeta.has(id));
+    if (needFriends && userIds.length > 0 && (missingFriendMeta || now - this.lastFriendsRefreshAtMs > 60_000)) {
+      this.lastFriendsRefreshAtMs = now;
+      tasks.push(driver.friends().then(list => {
+        this.rememberFriendNames(list);
+        this.cachedFriends = { at: Date.now(), list };
+      }).catch(() => undefined));
+    }
+    if (tasks.length) await Promise.all(tasks);
+  }
+
+  private formatAuthorizedFriendDisplay(id: string): { display: string; aliases: string[] } {
+    const meta = this.friendMeta.get(id);
+    const remark = meta?.remark ?? '';
+    const nickname = meta?.nickname ?? '';
+    const fallbackName = this.friendNames.get(id) ?? '';
+    const aliases = [...new Set([remark, nickname, fallbackName].map(s => s.trim()).filter(s => s && s !== id))];
+    const display = remark && nickname && remark !== nickname
+      ? `${remark}（昵称：${nickname}）`
+      : (aliases[0] ?? id);
+    return { display, aliases };
+  }
+
+  private async proactiveTargets(
+    opts: { kind: ProactiveTargetFilter; query?: string },
+    signal?: AbortSignal,
+  ): Promise<ToolOutcome> {
+    const auth = this.authorizedProactiveIds();
+    if (!auth.proactive.enabled) {
+      return failed('未查询：微尘 QQ 已关闭主动发消息功能，可在插件「策略与偏好 → 主动发消息」中开启');
+    }
+    if (!this.isOnlineForProactive()) {
+      return failed('未查询：微尘 QQ 当前未在线，请确认 OneBot 已连接并启用');
+    }
+    if (this.hasActiveStandardGroupTurn()) {
+      return failed('未查询：群聊现场回合不允许枚举或跨通道操作其他目标');
+    }
+    if (signal?.aborted) return failed('未查询：已取消');
+    await this.ensureProactiveCatalog(opts.kind !== 'dm', opts.kind !== 'group', auth.groupIds, auth.userIds);
+    if (signal?.aborted) return failed('未查询：已取消');
+
+    const q = opts.query?.trim().toLowerCase() ?? '';
+    const groupLines: string[] = [];
+    if (opts.kind !== 'dm') {
+      for (const id of auth.groupIds) {
+        const name = this.groupNames.get(id) ?? '';
+        const match = !q || id.includes(q) || name.toLowerCase().includes(q);
+        if (!match) continue;
+        groupLines.push(name && name !== id ? `- ${name}（群号 ${id}）` : `- 群号 ${id}`);
+      }
+    }
+    const dmLines: string[] = [];
+    if (opts.kind !== 'group') {
+      for (const id of auth.userIds) {
+        const { display, aliases } = this.formatAuthorizedFriendDisplay(id);
+        const match = !q || id.includes(q) || aliases.some(a => a.toLowerCase().includes(q));
+        if (!match) continue;
+        dmLines.push(display !== id ? `- ${display}（QQ ${id}）` : `- QQ ${id}`);
+      }
+    }
+
+    const parts: string[] = ['已授权主动发消息目标（默认仅展示白名单授权群聊与好友）：'];
+    if (opts.kind !== 'dm') {
+      parts.push('[群聊]', ...(groupLines.length ? groupLines : ['- （无匹配授权群聊）']));
+    }
+    if (opts.kind !== 'group') {
+      parts.push('[好友私聊]', ...(dmLines.length ? dmLines : ['- （无匹配授权好友）']));
+    }
+    if (!auth.groupIds.length && !auth.userIds.length) {
+      parts.push('提示：当前没有已开启主动发送的白名单目标。请先在微尘 QQ「通道与动态」配置监听群或私聊白名单好友，再在「策略与偏好 → 主动发消息」确认开启。');
+    }
+    if (auth.proactive.allowUnlisted) {
+      parts.push('说明：已开启允许未加白名单号码；也可直接传任意数字 QQ 号或群号给 qqmote_send，并显式指定 targetType（group 或 dm）。');
+    }
+    return { text: parts.join('\n') };
+  }
+
+  private getProactiveLimits(kind: ProactiveTargetKind, targetId: string): ChatLimits {
+    const key = `${kind}:${targetId}`;
+    let limits = this.proactiveLimits.get(key);
+    if (!limits) {
+      limits = new ChatLimits(
+        () => kind === 'dm'
+          ? effectiveDmLimits(this.ctx.cfg, this.safeDmCfg().maxPer10Minutes)
+          : effectiveGroupLimits(this.ctx.cfg, targetId),
+        this.ctx.timezone,
+        () => { this.host?.log.info('主动发送频控达到上限'); },
+      );
+      this.proactiveLimits.set(key, limits);
+      if (this.proactiveLimits.size > 128) {
+        this.proactiveLimits.delete(this.proactiveLimits.keys().next().value!);
+      }
+    }
+    return limits;
+  }
+
+  private findProactiveLaneSink(kind: ProactiveTargetKind, targetId: string): {
+    limits: ChatLimits;
+    sharedOwner: boolean;
+    markPending: (outgoing: string, raw: string, at: number) => void;
+    recordConfirmed: (outgoing: string, raw: string, sentAt: number, msgId: string, hasImage: boolean, confirmedAt: number) => void;
+    recordStickerConfirmed: (msgId: string, confirmedAt: number) => void;
+  } {
+    if (this.single) {
+      if (kind === 'group') {
+        const lane = (this.single.groups?.lanes() as GroupChannel[] | undefined)?.find(l => l.group === targetId);
+        if (lane) {
+          return {
+            limits: lane.proactiveLimits(),
+            sharedOwner: this.ctx.cfg.sharedAccount?.enabled === true,
+            markPending: (out, raw, at) => lane.markProactivePending(out, raw, at),
+            recordConfirmed: (out, raw, sentAt, msgId, hasImg, cAt) => lane.recordProactiveConfirmed(out, raw, sentAt, msgId, hasImg, cAt),
+            recordStickerConfirmed: (msgId, cAt) => lane.recordProactiveStickerConfirmed(msgId, cAt),
+          };
+        }
+      } else {
+        const lane = this.single.dms.get(targetId);
+        if (lane) {
+          return {
+            limits: lane.proactiveLimits(),
+            sharedOwner: this.ctx.cfg.sharedAccount?.enabled === true,
+            markPending: (out, raw, at) => lane.markProactivePending(out, raw, at),
+            recordConfirmed: (out, raw, sentAt, msgId, hasImg, cAt) => lane.recordProactiveConfirmed(out, raw, sentAt, msgId, hasImg, cAt),
+            recordStickerConfirmed: (msgId, cAt) => lane.recordProactiveStickerConfirmed(msgId, cAt),
+          };
+        }
+      }
+    } else if (this.standardHub) {
+      const lane = this.standardHub.findLane(kind, targetId);
+      if (lane) {
+        return {
+          limits: lane.limits,
+          sharedOwner: Boolean(lane.owner),
+          markPending: (out, raw, at) => lane.markProactivePending(out, raw, at),
+          recordConfirmed: (out, raw, sentAt, msgId, hasImg, cAt) => lane.recordProactiveConfirmed(out, raw, sentAt, msgId, kind, targetId, hasImg, cAt),
+          recordStickerConfirmed: (msgId, cAt) => lane.recordProactiveStickerConfirmed(msgId, cAt),
+        };
+      }
+    } else if (kind === 'group') {
+      const legacyLane = ((this.groups?.lanes() ?? (this.group ? [this] : [])) as QQMoteWorld[]).find(w => w.group === targetId);
+      if (legacyLane) {
+        return {
+          limits: legacyLane.limits,
+          sharedOwner: Boolean(legacyLane.owner),
+          markPending: (out, raw, at) => { try { legacyLane.echoes?.markPair(out, raw, at); } catch { /* ignore */ } },
+          recordConfirmed: (out, raw, sentAt, msgId, hasImg, cAt) => {
+            try { legacyLane.echoes?.markPair(out, raw, sentAt, msgId); } catch { /* ignore */ }
+            legacyLane.sent.delete(msgId);
+            legacyLane.sent.set(msgId, cAt);
+            if (legacyLane.sent.size > 500) legacyLane.sent.delete(legacyLane.sent.keys().next().value!);
+            const botLine: Line = {
+              id: msgId, sender: this.account, atMs: Math.floor(cAt / 1000) * 1000, label: '你',
+              parts: hasImg ? [raw, '[表情]'] : [raw], called: false, bot: true, mention: false, intact: !hasImg,
+            };
+            legacyLane.buffer.acceptBotEcho(botLine, cAt);
+            if (this.ctx.cfg.archive?.enabled) {
+              try { legacyLane.archive.appendMessage(legacyLane.scope, targetId, botLine); } catch { /* ignore */ }
+            }
+          },
+          recordStickerConfirmed: (msgId, cAt) => {
+            legacyLane.sent.delete(msgId);
+            legacyLane.sent.set(msgId, cAt);
+            if (legacyLane.sent.size > 500) legacyLane.sent.delete(legacyLane.sent.keys().next().value!);
+          },
+        };
+      }
+    }
+    return {
+      limits: this.getProactiveLimits(kind, targetId),
+      sharedOwner: this.ctx.cfg.sharedAccount?.enabled === true,
+      markPending: () => {},
+      recordConfirmed: () => {},
+      recordStickerConfirmed: () => {},
+    };
+  }
+
+  private async proactiveSend(
+    opts: {
+      target: string;
+      targetType?: ProactiveTargetKind;
+      text: string;
+      sticker?: Mood;
+      stickerFolder?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<ToolOutcome> {
+    const auth = this.authorizedProactiveIds();
+    if (!auth.proactive.enabled) {
+      return failed('未发送：微尘 QQ 已关闭主动发消息功能，可在插件「策略与偏好 → 主动发消息」中开启');
+    }
+    const driver = this.driver;
+    if (!driver || !this.isOnlineForProactive()) {
+      return failed('未发送：微尘 QQ 当前未在线，请确认 OneBot 已连接并启用');
+    }
+    if (this.hasActiveStandardGroupTurn()) {
+      return failed('未发送：当前处于群聊现场回合，请用 qqmote_reply 回复本群，不允许跨目标主动发送');
+    }
+    if (signal?.aborted) return failed('未发送：已取消');
+
+    const rawTarget = opts.target.trim();
+    const isNumericId = /^[1-9]\d*$/.test(rawTarget) && Number.isSafeInteger(Number(rawTarget));
+    await this.ensureProactiveCatalog(
+      opts.targetType !== 'dm',
+      opts.targetType !== 'group',
+      auth.groupIds,
+      auth.userIds,
+    );
+    if (signal?.aborted || !this.isOnlineForProactive()) return failed('未发送：已取消或连接已断开');
+
+    let resolved: { kind: ProactiveTargetKind; id: string; display: string } | undefined;
+    const authGroupSet = new Set(auth.groupIds);
+    const authUserSet = new Set(auth.userIds);
+
+    if (isNumericId) {
+      const hits: Array<{ kind: ProactiveTargetKind; id: string; display: string }> = [];
+      if (opts.targetType !== 'dm' && authGroupSet.has(rawTarget)) {
+        hits.push({ kind: 'group', id: rawTarget, display: this.groupNames.get(rawTarget) ?? rawTarget });
+      }
+      if (opts.targetType !== 'group' && authUserSet.has(rawTarget)) {
+        hits.push({ kind: 'dm', id: rawTarget, display: this.formatAuthorizedFriendDisplay(rawTarget).display });
+      }
+      if (hits.length === 1) {
+        resolved = hits[0];
+      } else if (hits.length > 1) {
+        return failed(`未发送：号码 ${rawTarget} 同时命中已授权的群聊与好友，请补充 targetType（group 或 dm）以明确目标`);
+      } else if (auth.proactive.allowUnlisted) {
+        if (!opts.targetType) {
+          return failed(`未发送：号码 ${rawTarget} 不在白名单中；向未加白名单号码发送时请显式指定 targetType（group 或 dm）`);
+        }
+        const display = opts.targetType === 'group'
+          ? (this.groupNames.get(rawTarget) ?? rawTarget)
+          : this.formatAuthorizedFriendDisplay(rawTarget).display;
+        resolved = { kind: opts.targetType, id: rawTarget, display };
+      } else {
+        return failed(`未发送：目标 ${rawTarget} 不在已授权白名单中。请先用 qqmote_targets 查看已授权群聊与好友，或在微尘 QQ「策略与偏好 → 主动发消息」中授权该目标。`);
+      }
+    } else {
+      const q = rawTarget.toLowerCase();
+      type Candidate = { kind: ProactiveTargetKind; id: string; display: string; names: string[] };
+      const candidates: Candidate[] = [];
+      if (opts.targetType !== 'dm') {
+        for (const id of auth.groupIds) {
+          const name = (this.groupNames.get(id) ?? '').trim();
+          if (name) candidates.push({ kind: 'group', id, display: name, names: [name] });
+        }
+      }
+      if (opts.targetType !== 'group') {
+        for (const id of auth.userIds) {
+          const { display, aliases } = this.formatAuthorizedFriendDisplay(id);
+          if (aliases.length) candidates.push({ kind: 'dm', id, display, names: aliases });
+        }
+      }
+      const exact = candidates.filter(c => c.names.some(n => n.toLowerCase() === q));
+      const matched = exact.length ? exact : candidates.filter(c => c.names.some(n => n.toLowerCase().includes(q)));
+      if (matched.length === 1) {
+        resolved = { kind: matched[0].kind, id: matched[0].id, display: matched[0].display };
+      } else if (matched.length > 1) {
+        const list = matched.slice(0, 6).map(c => `${c.kind === 'group' ? '群聊' : '好友'}「${c.display}」(${c.id})`).join('、');
+        return failed(`未发送：名称「${rawTarget}」同时匹配多个已授权目标：${list}。请改用具体号码或指定 targetType。`);
+      } else {
+        const hint = auth.proactive.allowUnlisted
+          ? '；若要发给未加白名单目标，请直接填数字 QQ 号或群号并指定 targetType'
+          : '';
+        return failed(`未发送：未在已授权白名单中找到名为「${rawTarget}」的目标。请先调用 qqmote_targets 查看可用名单${hint}。`);
+      }
+    }
+
+    const budgeted = applyReplyBudget(opts.text, replyBudgetFor('', resolved.kind));
+    if (!budgeted.ok) return failed(budgeted.error);
+    const bodyText = budgeted.text;
+
+    const sink = this.findProactiveLaneSink(resolved.kind, resolved.id);
+    const now = Date.now();
+    const dayKey = stickerDayKey(this.ctx.timezone, now);
+    if (this.proactiveStickerDay.key !== dayKey) this.proactiveStickerDay = { key: dayKey, count: 0 };
+    const { image, deliveryMode, skipReason } = resolveStickerSend(
+      this.ctx.botDir, this.ctx.cfg.stickers, this.proactiveTextNeeded, sink.limits.allowsSticker(now),
+      opts.sticker, bodyText, this.proactiveRecentStickers, this.proactiveStickerDay.count, opts.stickerFolder, this.stickers,
+    );
+    const sigCfg = safeSignatureConfig(this.ctx.cfg.signature);
+    const splitCfg = safeSplitConfig(this.ctx.cfg.split, this.ctx.cfg.scene);
+    const rawSeparate = !!image && deliveryMode === 'separate';
+    const allowSplit = splitCfg.enabled && (!sink.sharedOwner || splitCfg.allowInSharedAccount);
+    const plan = allowSplit && !rawSeparate
+      ? planSplitBubbles(bodyText, splitCfg, this.bubbleSplitPauseMs)
+      : { chunks: [bodyText], waitsMs: [0], cancelledByThreshold: false };
+    const wantSplit = plan.chunks.length >= 2;
+    const want = rawSeparate ? 2 : plan.chunks.length;
+    const canSend = () => !signal?.aborted && this.isOnlineForProactive() && !this.hasActiveStandardGroupTurn();
+    if (!canSend()) return failed('未发送：连接已断开或已取消');
+
+    const reservation = sink.limits.reserveSend(want, Date.now(), { priority: 'normal', deliveryReserve: 0 });
+    if (!reservation.ok) return failed(SEND_BLOCK_TEXT[reservation.reason]);
+    const { lease, granted } = reservation;
+    const doSplit = wantSplit && granted >= plan.chunks.length;
+    if (wantSplit && !doSplit) lease.shrinkTo(1);
+    const separateMode = rawSeparate && granted >= 2;
+    const effectiveImage = rawSeparate && granted < 2 ? undefined : image;
+    const effectiveSkipReason = rawSeparate && granted < 2
+      ? (skipReason ?? '发送额度仅剩 1 条，已优先发送正文')
+      : skipReason;
+    const kindLabel = resolved.kind === 'group' ? '群聊' : '好友';
+    const targetLabel = resolved.display !== resolved.id ? `${kindLabel}「${resolved.display}」(${resolved.id})` : `${kindLabel} ${resolved.id}`;
+
+    try {
+      if (doSplit) {
+        const rawChunks = plan.chunks;
+        const outChunks = await signPlannedChunks(rawChunks, sigCfg, raw => applySignature(raw, sigCfg, {
+          isDm: resolved.kind === 'dm', timezone: this.ctx.timezone, signal,
+        }));
+        const at1 = Date.now();
+        if (!canSend()) return failed('未发送：连接已断开或已取消');
+        const pre1 = lease.canAttempt(at1);
+        if (!pre1.ok) return failed(SEND_BLOCK_TEXT[pre1.reason === 'exhausted' ? 'send' : pre1.reason]);
+        sink.markPending(outChunks[0], rawChunks[0], at1);
+        lease.beginAttempt(at1);
+        const r1 = resolved.kind === 'dm'
+          ? await driver.sendPrivate(resolved.id, outChunks[0], signal)
+          : await driver.send(resolved.id, undefined, outChunks[0], signal);
+        if (r1.kind === 'rejected') return failed(`发送失败：平台拒绝向${targetLabel}发送`);
+        if (r1.kind === 'unknown') return { text: `向${targetLabel}发送结果未确认，勿重发` };
+        sink.limits.stats.confirmed++;
+        sink.recordConfirmed(outChunks[0], rawChunks[0], at1, r1.id, false, Date.now());
+        let confirmedCount = 1;
+        let partialReason: PartialSendReason | undefined;
+        let sleptMs = 0;
+        let budgetCut = false;
+        for (let i = 1; i < rawChunks.length; i++) {
+          const isLast = i === rawChunks.length - 1;
+          const w = takeSplitWaitMs(plan.waitsMs[i] ?? 0, sleptMs, splitCfg.maxTotalSec, budgetCut, this.bubbleSplitPauseMs !== undefined);
+          sleptMs = w.nextSleptMs;
+          budgetCut = w.nextBudgetCut;
+          const okPause = w.waitMs > 0 ? await pauseAbortable(w.waitMs, signal) : canSend();
+          if (!okPause || !canSend()) { partialReason = 'cancelled'; break; }
+          const atI = Date.now();
+          const stepI = lease.beginAttempt(atI);
+          if (!stepI.ok) {
+            partialReason = stepI.reason === 'conflict' ? 'conflict' : stepI.reason === 'backoff' ? 'backoff' : 'send_limit';
+            break;
+          }
+          const attachImage = isLast ? effectiveImage : undefined;
+          sink.markPending(outChunks[i], rawChunks[i], atI);
+          const rI = resolved.kind === 'dm'
+            ? await driver.sendPrivate(resolved.id, outChunks[i], signal, attachImage?.data)
+            : await driver.send(resolved.id, undefined, outChunks[i], signal, attachImage?.data);
+          if (rI.kind === 'confirmed') {
+            confirmedCount++;
+            sink.limits.stats.confirmed++;
+            sink.recordConfirmed(outChunks[i], rawChunks[i], atI, rI.id, Boolean(attachImage), Date.now());
+            if (attachImage) {
+              pushRecentSticker(this.proactiveRecentStickers, attachImage.digest);
+              this.proactiveTextNeeded = stickerGapOf(this.ctx.cfg.stickers);
+              this.proactiveStickerDay.count++;
+              this.stickers.recordUsed(attachImage.digest);
+            } else if (isLast && this.proactiveTextNeeded) {
+              this.proactiveTextNeeded--;
+            }
+          } else if (rI.kind === 'rejected') {
+            partialReason = 'platform_rejected';
+            break;
+          } else {
+            partialReason = 'unknown_receipt';
+            break;
+          }
+        }
+        this.host?.log.info('已主动发送 QQ 消息', { targetKind: resolved.kind, targetId: resolved.id, confirmedCount, totalChunks: rawChunks.length });
+        if (confirmedCount < rawChunks.length) {
+          const reason = partialReason ?? 'second_bubble_failed';
+          sink.limits.notePartial(reason, Date.now());
+          return { text: `已向${targetLabel}发送 ${confirmedCount}/${rawChunks.length} 条，后续气泡未送达（${PARTIAL_REASON_LABEL[reason]}）` };
+        }
+        return { text: `已向${targetLabel}发送消息。${sendReceiptText(effectiveImage, opts.sticker, effectiveSkipReason, budgeted.trimmed, false)}` };
+      }
+
+      const outgoing = await applySignature(bodyText, sigCfg, {
+        isDm: resolved.kind === 'dm', timezone: this.ctx.timezone, signal,
+      });
+      const sendAt = Date.now();
+      if (!canSend()) return failed('未发送：连接已断开或已取消');
+      const pre = lease.canAttempt(sendAt);
+      if (!pre.ok) return failed(SEND_BLOCK_TEXT[pre.reason === 'exhausted' ? 'send' : pre.reason]);
+      sink.markPending(outgoing, bodyText, sendAt);
+      lease.beginAttempt(sendAt);
+      const sendReceipt = resolved.kind === 'dm'
+        ? await driver.sendPrivate(resolved.id, outgoing, signal, separateMode ? undefined : effectiveImage?.data)
+        : await driver.send(resolved.id, undefined, outgoing, signal, separateMode ? undefined : effectiveImage?.data);
+      if (sendReceipt.kind === 'rejected') return failed(`发送失败：平台拒绝向${targetLabel}发送`);
+      if (sendReceipt.kind === 'unknown') return { text: `向${targetLabel}发送结果未确认，勿重发` };
+      sink.limits.stats.confirmed++;
+
+      let separateDelivered = false;
+      let partialReason: PartialSendReason | undefined;
+      if (separateMode && effectiveImage) {
+        if (!canSend()) {
+          partialReason = 'cancelled';
+        } else {
+          const okDelay = await pauseAbortable(this.stickerSeparatePauseMs, signal);
+          if (!okDelay || !canSend()) {
+            partialReason = 'cancelled';
+          } else {
+            const step2 = lease.beginAttempt(Date.now());
+            if (!step2.ok) {
+              partialReason = step2.reason === 'conflict' ? 'conflict' : step2.reason === 'backoff' ? 'backoff' : 'send_limit';
+            } else {
+              const stickerReceipt = resolved.kind === 'dm'
+                ? await driver.sendPrivateSticker(resolved.id, effectiveImage.data, signal)
+                : await driver.sendSticker(resolved.id, effectiveImage.data, signal);
+              if (stickerReceipt.kind === 'confirmed') {
+                separateDelivered = true;
+                pushRecentSticker(this.proactiveRecentStickers, effectiveImage.digest);
+                this.proactiveTextNeeded = stickerGapOf(this.ctx.cfg.stickers);
+                this.proactiveStickerDay.count++;
+                this.stickers.recordUsed(effectiveImage.digest);
+                sink.recordStickerConfirmed(stickerReceipt.id, Date.now());
+              } else if (stickerReceipt.kind === 'rejected') {
+                partialReason = 'platform_rejected';
+              } else {
+                partialReason = 'unknown_receipt';
+              }
+            }
+          }
+        }
+      } else if (effectiveImage && !separateMode) {
+        pushRecentSticker(this.proactiveRecentStickers, effectiveImage.digest);
+        this.proactiveTextNeeded = stickerGapOf(this.ctx.cfg.stickers);
+        this.proactiveStickerDay.count++;
+        this.stickers.recordUsed(effectiveImage.digest);
+      }
+
+      const hasDeliveredImage = separateMode ? separateDelivered : !!effectiveImage;
+      if (!hasDeliveredImage && this.proactiveTextNeeded) this.proactiveTextNeeded--;
+      sink.recordConfirmed(outgoing, bodyText, sendAt, sendReceipt.id, hasDeliveredImage, Date.now());
+      if (separateMode && !separateDelivered) {
+        sink.limits.notePartial(partialReason ?? 'sticker_failed', Date.now());
+      }
+      this.host?.log.info('已主动发送 QQ 消息', { targetKind: resolved.kind, targetId: resolved.id, messageId: sendReceipt.id });
+      const receiptNote = sendReceiptText(
+        hasDeliveredImage ? effectiveImage : undefined,
+        opts.sticker,
+        separateMode && !separateDelivered ? `独立表情气泡未送达（${PARTIAL_REASON_LABEL[partialReason ?? 'sticker_failed']}）` : effectiveSkipReason,
+        budgeted.trimmed,
+        separateDelivered,
+      );
+      return { text: `已向${targetLabel}发送消息（消息 ID：${sendReceipt.id}）。${receiptNote}` };
+    } finally {
+      lease.release();
+    }
   }
 
   /** 将已发现的群名/群号、私聊白名单与账号标识零 Token 同步给 bot-mote 管理面（优先已监听群与白名单私聊，上限 512）。 */
@@ -3809,10 +5044,15 @@ export class QQMoteWorld implements World {
 
   private currentArchiveStats() {
     const s = this.single, hub = this.standardHub, account = this.account;
-    return this.archive.stats(Date.now(), id =>
-      s && account ? bucket(s, opaqueId(account, id))
-      : hub && account ? hub.bucket(opaqueId(account, id))
-      : undefined);
+    try {
+      return this.archive.stats(Date.now(), id =>
+        s && account ? bucket(s, opaqueId(account, id))
+        : hub && account ? hub.bucket(opaqueId(account, id))
+        : undefined);
+    } catch (err) {
+      this.host?.log.warn('读取流水账统计失败', { error: err instanceof Error ? err.message : String(err) });
+      return { totalMessages: 0, totalDigests: 0, groups: {} };
+    }
   }
 
   private listeningIds() {
@@ -3924,6 +5164,7 @@ export class QQMoteWorld implements World {
     const blocker=syncFailed?'sync':this.digestBlocker();
     const cfg = this.ctx.cfg;
     const dm = this.safeDmCfg();
+    const proactive = this.safeProactiveCfg();
     const ambient = this.safeAmbientCfg(true);
     const scene = this.safeSceneCfg();
     const archive = this.safeArchiveCfg();
@@ -3936,6 +5177,10 @@ export class QQMoteWorld implements World {
     const selectedGroups = Array.isArray(cfg.listenGroups)
       ? cfg.listenGroups
       : (cfg.groupIds && cfg.groupIds.trim() ? this.safeIds(cfg.groupIds) : []);
+    const dmWhitelistIds = this.safeIds(dm.allowUsers);
+    if (dmWhitelistIds.length > 0) {
+      await this.ensureProactiveCatalog(false, true, [], dmWhitelistIds);
+    }
     const listening=this.listeningIds();
     const stickers = safeStickerConfig(cfg.stickers);
     const ambientIds = this.safeIds(ambient.groups);
@@ -3954,6 +5199,21 @@ export class QQMoteWorld implements World {
       digestingGroup: this.digestInFlightGroup,
       archiveStats: this.currentArchiveStats(),
       limitWindows: this.buildLimitWindows(t),
+      proactiveWhitelist: {
+        dmListening: dm.enabled,
+        groups: selectedGroups.map(id => ({
+          id,
+          name: this.groupNames.get(id) ?? id,
+          listening: listening.has(id),
+        })),
+        friends: dmWhitelistIds.map(id => {
+          const meta = this.friendMeta.get(id);
+          const remark = meta?.remark ?? '';
+          const nickname = meta?.nickname ?? '';
+          const name = this.friendNames.get(id) || remark || nickname || id;
+          return { id, name, nickname, remark };
+        }),
+      },
       cfg: {
         wakeWords: cfg.wakeWords ?? '',
         wakeOnReply: cfg.wakeOnReply === true,
@@ -3977,6 +5237,7 @@ export class QQMoteWorld implements World {
           allowUsers: typeof dm.allowUsers === 'string' ? dm.allowUsers : this.safeIds(dm.allowUsers).join(', '),
           maxPer10Minutes: dm.maxPer10Minutes,
         },
+        proactive,
         ambient,
         archive,
         digest,
@@ -3989,6 +5250,523 @@ export class QQMoteWorld implements World {
         name: this.groupNames.get(id) ?? id,
         listening: listening.has(id),
       })),
+    };
+  }
+
+  /** 测试专用暂停钩子（演练 3：暂停在发送前核验群管静默打断）。 */
+  setBeforePlatformSendHook(hook?: (unit: MediaUnitInput) => Promise<void> | void): void {
+    this.beforePlatformSendHook = hook;
+  }
+
+  private buildTransportConfig() {
+    return {
+      mode: this.ctx.cfg.mediaTransport?.mode ?? 'base64_ws' as const,
+      sharedUploadDir: this.ctx.cfg.mediaTransport?.sharedUploadDir,
+      remoteUploadPrefix: this.ctx.cfg.mediaTransport?.remoteUploadPrefix,
+      nativeAudio: this.ctx.cfg.mediaTransport?.nativeAudio,
+      nativeVideo: this.ctx.cfg.mediaTransport?.nativeVideo,
+      allowDowngradeToFile: this.ctx.cfg.mediaTransport?.allowDowngradeToFile,
+      isRemoteEndpoint: this.ctx.cfg.mediaTransport?.isRemoteEndpoint,
+    };
+  }
+
+  /** 按协商能力暴露给 Bot 端的延迟交付、实时身份验证、公共目录与传输能力桥（§5, §10.3, R01, R04, R05）。 */
+  getChatDeliveryBridge() {
+    const chat = this.single?.chat ?? this.chat;
+    if (!chat) return undefined;
+    const world = this;
+    const hashActor = (realId: string) => createHash('sha256').update(`qqmote-actor/v1:${realId}`).digest('hex').slice(0, 32);
+    const hashRoom = (kind: 'group' | 'dm', realId: string) => createHash('sha256').update(`qqmote-room/v1:${kind}:${realId}`).digest('hex').slice(0, 32);
+    return {
+      worldId: this.id,
+      getChannelCapabilities: () => {
+        const activeChat = world.single?.chat ?? world.chat;
+        const negotiated = activeChat?.negotiatedCapabilities ?? [];
+        const isLegacy = Boolean(world.branch || world.groupHost);
+        const caps = detectTransportCapabilities(world.buildTransportConfig(), Boolean(activeChat) && !isLegacy, negotiated);
+        if (isLegacy) {
+          caps.mode = 'legacy' as typeof caps.mode;
+          caps.missingReasons['deferred-delivery'] = '旧多 Core branch/groupHost 模式不支持 1.1 异步交付能力';
+        }
+        return caps;
+      },
+      verifyTurnOrigin: (input: { session: string; turn: string }) => {
+        const s = world.single;
+        const activeChat = s?.chat;
+        if (!s || !activeChat || !world.account || input.session !== activeChat.proof().session) {
+          return { ok: false, error: 'session_mismatch' };
+        }
+        const origin = s.turnOrigins.get(input.turn);
+        if (!origin || origin.account !== world.account || origin.recalled) {
+          return { ok: false, error: 'turn_origin_missing' };
+        }
+        const actorHash = hashActor(origin.realActorId);
+        const roomHash = hashRoom(origin.conversationKind, origin.realConversationId);
+        const identityEpoch = world.deliveryBindings?.getIdentityEpoch(world.account, origin.conversationKind === 'group' ? origin.realConversationId : undefined) ?? 1;
+        return {
+          ok: true,
+          platform: 'qq',
+          namespace: 'onebot.qq.opaque.v1',
+          accountOpaque: s.accountScope,
+          conversationKind: origin.conversationKind,
+          opaqueConversationId: origin.opaqueConversationId,
+          opaqueActorId: origin.opaqueActorId,
+          opaqueTriggerId: origin.opaqueTriggerId,
+          platformActorKey: actorHash,
+          platformRoomKey: roomHash,
+          identityEpoch,
+          isRoomAdmin: origin.isRoomAdmin,
+          ...(origin.triggerText ? { triggerText: origin.triggerText } : {}),
+          checkAccess: (lists: { allowGroups?: string[]; denyGroups?: string[]; allowUsers?: string[]; denyUsers?: string[] }) => {
+            if (origin.conversationKind === 'group') {
+              if (lists.denyGroups?.includes(origin.realConversationId) || lists.denyGroups?.includes(origin.opaqueConversationId)) {
+                return { allowed: false, reason: '当前群未开放此能力' };
+              }
+              if (lists.allowGroups?.length && !lists.allowGroups.includes(origin.realConversationId) && !lists.allowGroups.includes(origin.opaqueConversationId)) {
+                return { allowed: false, reason: '当前群不在允许名单内' };
+              }
+            }
+            if (lists.denyUsers?.includes(origin.realActorId) || lists.denyUsers?.includes(origin.opaqueActorId) || lists.denyUsers?.includes(actorHash)) {
+              return { allowed: false, reason: '该账号已被限制使用此能力' };
+            }
+            if (lists.allowUsers?.length && !lists.allowUsers.includes(origin.realActorId) && !lists.allowUsers.includes(origin.opaqueActorId) && !lists.allowUsers.includes(actorHash)) {
+              return { allowed: false, reason: '当前账号不在允许使用名单内' };
+            }
+            return { allowed: true };
+          },
+        };
+      },
+      inspectTurnImageSlots: (input: { session: string; turn: string }) => {
+        const s = world.single;
+        const activeChat = s?.chat;
+        if (!s || !activeChat || !world.account || input.session !== activeChat.proof().session) {
+          return { status: 'quote_unavailable' as const, totalSlots: 0, reason: '当前会话凭据已失效，请重新发送。' };
+        }
+        if (!world.ctx.cfg.media.enabled) {
+          return { status: 'no_source' as const, totalSlots: 0, reason: '当前未开启媒体读取。' };
+        }
+        const origin = s.turnOrigins.get(input.turn);
+        if (!origin || origin.account !== world.account || origin.recalled) {
+          return { status: 'quote_unavailable' as const, totalSlots: 0, reason: '当前消息已撤回或现场已失效，请重新发送。' };
+        }
+        const state = origin.imageSlotState;
+        if (!state) {
+          return { status: 'ambient_disallowed' as const, totalSlots: 0, reason: '当前回合不支持读取参考图编号。' };
+        }
+        if (state.sourceRecalled) {
+          return { status: 'quote_unavailable' as const, totalSlots: 0, reason: '引用的原图消息已撤回，请重新发送。' };
+        }
+        if (state.resolved.status !== 'ready') {
+          return { status: state.resolved.status, totalSlots: state.resolved.totalSlots, reason: state.resolved.reason };
+        }
+        return {
+          status: 'ready' as const,
+          sourceKind: state.resolved.sourceKind,
+          totalSlots: state.resolved.totalSlots,
+        };
+      },
+      readTurnImageSlot: async (input: { session: string; turn: string; slot: number; signal?: AbortSignal }) => {
+        const s = world.single;
+        const activeChat = s?.chat;
+        if (!s || !activeChat || !world.account || input.session !== activeChat.proof().session) {
+          return { ok: false as const, errorCode: 'turn_invalid' as const, reason: '当前会话凭据已失效，请重新发送。' };
+        }
+        if (!world.ctx.cfg.media.enabled) {
+          return { ok: false as const, errorCode: 'turn_invalid' as const, reason: '当前未开启媒体读取。' };
+        }
+        const origin = s.turnOrigins.get(input.turn);
+        if (!origin || origin.account !== world.account || origin.recalled) {
+          return { ok: false as const, errorCode: 'turn_invalid' as const, reason: '当前消息已撤回或现场已失效，请重新发送。' };
+        }
+        const state = origin.imageSlotState;
+        if (!state || state.sourceRecalled) {
+          return { ok: false as const, errorCode: 'quote_unavailable' as const, reason: '引用的原图消息已撤回或不可读，请重新发送。' };
+        }
+        if (state.resolved.status !== 'ready') {
+          return { ok: false as const, errorCode: state.resolved.status, reason: state.resolved.reason };
+        }
+        if (!Number.isInteger(input.slot) || input.slot < 1 || input.slot > state.resolved.totalSlots) {
+          return {
+            ok: false as const,
+            errorCode: 'slot_out_of_range' as const,
+            reason: `当前消息只有 ${state.resolved.totalSlots} 张普通图片，找不到图${input.slot}。`,
+          };
+        }
+        const entry = state.resolved.slots.find(x => x.slot === input.slot);
+        if (!entry) {
+          return {
+            ok: false as const,
+            errorCode: 'slot_missing_or_failed' as const,
+            reason: `图${input.slot}没读到，请把需要的图片放在同一条消息里重发。`,
+          };
+        }
+        const combinedSignal = input.signal ? combineSignals(state.signal, input.signal) : state.signal;
+        const readRes = await readFullImageForSlot({
+          url: entry.url,
+          capturedRawByUrl: state.capturedRawByUrl,
+          budget: state.budget,
+          signal: combinedSignal,
+          request: s.mediaFetcher,
+        });
+        if (!readRes.ok) {
+          return {
+            ok: false as const,
+            errorCode: readRes.errorCode,
+            reason: readRes.errorCode === 'slot_missing_or_failed'
+              ? `图${input.slot}没读到，请把需要的图片放在同一条消息里重发。`
+              : readRes.reason,
+          };
+        }
+        return {
+          ok: true as const,
+          slot: input.slot,
+          bytes: readRes.bytes,
+          mime: readRes.mime,
+          width: readRes.width,
+          height: readRes.height,
+        };
+      },
+      registerDeliveryBinding: async (input: {
+        session: string;
+        turn?: string;
+        conversationKind: 'group' | 'dm';
+        conversationId: string;
+        opaqueConversationId?: string;
+        opaqueActorId?: string;
+        opaqueTriggerId?: string;
+        requesterUserId: string;
+        triggerMsgId: string;
+        triggerVersion: number;
+        taskId: string;
+        requiresAttachment: boolean;
+        isAutonomous?: boolean;
+        ttlMs: number;
+      }) => {
+        const s = world.single;
+        const activeChat = s?.chat;
+        const store = world.deliveryBindings;
+        if (!s || !activeChat || !store || !world.account) {
+          return { ok: false, errorCode: 'binding_failed' as const, error: '渠道交付归属存储不可用' };
+        }
+        if (input.session !== activeChat.proof().session) {
+          return { ok: false, errorCode: 'identity_mismatch' as const, error: '会话凭据已失效，拒绝登记延迟归属' };
+        }
+        // R01: 严格从存活受信现场（或同会话未撤回的 messageOrigins 确认单）还原真实平台号；严禁 Bot 自由指定收件人或直接传入匿名摘要
+        const opaqueConv = input.opaqueConversationId ?? input.conversationId;
+        const liveOrigin = input.turn ? s.turnOrigins.get(input.turn) : undefined;
+        const msgKey = input.opaqueTriggerId ? `${opaqueConv}:${input.opaqueTriggerId}` : '';
+        const histOrigin = msgKey ? s.messageOrigins.get(msgKey) : undefined;
+        let verifiedOrigin: LiveTurnOrigin | undefined;
+        if (liveOrigin && liveOrigin.account === world.account && liveOrigin.conversationKind === input.conversationKind && liveOrigin.opaqueConversationId === opaqueConv) {
+          if (!input.opaqueTriggerId || input.opaqueTriggerId === liveOrigin.opaqueTriggerId) {
+            verifiedOrigin = liveOrigin;
+          } else if (histOrigin && histOrigin.account === world.account && histOrigin.realConversationId === liveOrigin.realConversationId && histOrigin.realActorId === liveOrigin.realActorId) {
+            verifiedOrigin = histOrigin;
+          }
+        }
+        if (!verifiedOrigin || verifiedOrigin.recalled) {
+          return {
+            ok: false,
+            errorCode: (verifiedOrigin?.recalled ? 'trigger_recalled' : 'identity_mismatch') as 'trigger_recalled' | 'identity_mismatch',
+            error: verifiedOrigin?.recalled ? '原委托消息已撤回，拒绝受理' : '未匹配到有效的实时受信现场映射，拒绝登记交付归属',
+          };
+        }
+        if (!/^[1-9]\d*$/.test(verifiedOrigin.realConversationId)) {
+          return { ok: false, errorCode: 'identity_mismatch' as const, error: '真实目标平台号无效，已拒绝受理' };
+        }
+        const realTargetId = verifiedOrigin.realConversationId;
+        const realSenderId = verifiedOrigin.realActorId;
+        const realTriggerMsgId = verifiedOrigin.realTriggerMsgId;
+        const caps = detectTransportCapabilities(world.buildTransportConfig(), true, activeChat.negotiatedCapabilities);
+        const bnd = store.registerBinding({
+          account: world.account,
+          conversationKind: input.conversationKind,
+          conversationId: realTargetId,
+          opaqueConvId: verifiedOrigin.opaqueConversationId,
+          opaqueActorId: verifiedOrigin.opaqueActorId,
+          opaqueTriggerId: verifiedOrigin.opaqueTriggerId,
+          requesterUserId: realSenderId,
+          triggerMsgId: realTriggerMsgId,
+          triggerVersion: input.triggerVersion,
+          taskId: input.taskId,
+          requiresAttachment: input.requiresAttachment,
+          ttlMs: input.ttlMs,
+        });
+        return {
+          ok: true,
+          bindingId: bnd.bindingId,
+          identityEpoch: bnd.identityEpoch,
+          policyEpoch: 1,
+          transportCaps: caps,
+        };
+      },
+      revokeDeliveryBinding: async (bindingId: string, reason: string) => {
+        world.deliveryBindings?.revokeBinding(bindingId, reason);
+      },
+      setDeliveryUnitProgressListener: (cb?: typeof world.deliveryUnitProgressListener) => {
+        world.setDeliveryUnitProgressListener(cb);
+      },
+      notifyDeliveryReady: async (input: { session: string; bindingIds: string[]; urgent?: boolean; askConfirmationOnly?: boolean; skipTextMessageId?: string }) => {
+        const s = world.single;
+        const activeChat = s?.chat;
+        const store = world.deliveryBindings;
+        if (!s || !s.isOnline() || !activeChat || !store || !world.account) {
+          return { ok: false, transient: 'channel_offline' as const, retryAtMs: Date.now() + 1_500, error: 'channel_offline' };
+        }
+        if (input.session !== activeChat.proof().session) return { ok: false, error: 'session_mismatch' };
+        const rejectedBindings: Array<{ bindingId: string; reason: string }> = [];
+        const validBindings: Array<NonNullable<ReturnType<DeliveryBindingsStore['getBinding']>>> = [];
+        const nowCheck = Date.now();
+        for (const id of input.bindingIds) {
+          const b = store.getBinding(id);
+          if (!b || b.revoked || b.account !== world.account) {
+            rejectedBindings.push({ bindingId: id, reason: b?.revokeReason ?? 'binding_revoked' });
+            continue;
+          }
+          const curEpoch = store.getIdentityEpoch(world.account, b.conversationKind === 'group' ? b.conversationId : undefined);
+          if (b.identityEpoch !== curEpoch) {
+            rejectedBindings.push({ bindingId: id, reason: 'identity_epoch_changed' });
+            continue;
+          }
+          if (b.expiresAtMs <= nowCheck) {
+            rejectedBindings.push({ bindingId: id, reason: 'binding_expired' });
+            continue;
+          }
+          validBindings.push(b);
+        }
+        if (!validBindings.length) {
+          return { ok: false, error: 'binding_revoked_or_missing', rejectedBindings };
+        }
+        const runFlush = async (ids: string[]) => {
+          const nowMs = Date.now();
+          const list: Array<NonNullable<ReturnType<DeliveryBindingsStore['getBinding']>>> = [];
+          const flushRejected: Array<{ bindingId: string; reason: string }> = [...rejectedBindings];
+          for (const id of ids) {
+            const b = store.getBinding(id);
+            if (!b || b.revoked || b.account !== world.account) {
+              if (!flushRejected.some(x => x.bindingId === id)) flushRejected.push({ bindingId: id, reason: b?.revokeReason ?? 'binding_revoked' });
+              continue;
+            }
+            const curEpoch = store.getIdentityEpoch(world.account!, b.conversationKind === 'group' ? b.conversationId : undefined);
+            if (b.identityEpoch !== curEpoch) {
+              flushRejected.push({ bindingId: id, reason: 'identity_epoch_changed' });
+              continue;
+            }
+            if (b.expiresAtMs <= nowMs) {
+              flushRejected.push({ bindingId: id, reason: 'binding_expired' });
+              continue;
+            }
+            list.push(b);
+          }
+          if (!list.length) return { ok: false, error: 'binding_revoked', rejectedBindings: flushRejected };
+          const b0 = list[0];
+          if (!/^[1-9]\d*$/.test(b0.conversationId)) {
+            return { ok: false, error: 'invalid_real_target', rejectedBindings: flushRejected };
+          }
+          if (!s.isOnline()) {
+            return { ok: false, transient: 'channel_offline' as const, retryAtMs: nowMs + 1_500, error: 'channel_offline', rejectedBindings: flushRejected };
+          }
+          // R05 & R10: 交付发送从对应通道 ChatLimits 预占 deliveryReserve 预留预算
+          const deliveryLane = b0.conversationKind === 'group'
+            ? (s.groups?.lanes() as GroupChannel[] | undefined)?.find(l => l.group === b0.conversationId)
+            : s.dms.get(b0.conversationId);
+          const effectiveLimits = (deliveryLane as { limits?: ChatLimits; getLimits?: () => ChatLimits } | undefined)?.getLimits?.()
+            ?? (deliveryLane as { limits?: ChatLimits } | undefined)?.limits;
+          const deliveryReserve = world.ctx.cfg.policy?.deliveryReserve ?? 1;
+          // 先保留首条发送名额。窗口已满时不唤醒模型，也不消耗交付重试次数。
+          const reservation = effectiveLimits
+            ? effectiveLimits.reserveSend(1, nowMs, { priority: 'delivery', deliveryReserve })
+            : { ok: true as const, lease: { beginAttempt: () => ({ ok: true as const }), release: () => {} } };
+          if (!reservation.ok) {
+            const window = effectiveLimits!.sendWindowSnapshot(nowMs);
+            const waitMs = reservation.reason === 'send' && window.reserved === 0
+              ? window.nextRecoverMs ?? 5_000 : 5_000;
+            return {
+              ok: false, transient: 'rate_limited' as const, retryAtMs: nowMs + Math.max(250, waitMs),
+              error: reservation.reason, rejectedBindings: flushRejected,
+            };
+          }
+          const askConfirmOnly = input.askConfirmationOnly !== undefined
+            ? input.askConfirmationOnly
+            : (nowMs - b0.createdAtMs >= 24 * 60 * 60_000);
+          const skipTextMessageId = !askConfirmOnly && typeof input.skipTextMessageId === 'string' && input.skipTextMessageId.trim()
+            ? input.skipTextMessageId.trim()
+            : undefined;
+          const deliveryTurn = `dlv_${randomUUID()}`;
+          const grantId = `grt_${randomUUID()}`;
+          const textUnitId = askConfirmOnly ? `text_ask_${grantId}` : `text_dlv_${grantId}`;
+          const deliveryIds = list.map(b => b.taskId.startsWith('pending_') ? b.bindingId : b.taskId);
+          const opaqueConvId = b0.opaqueConvId || (b0.conversationKind === 'group' ? opaqueId(world.account!, b0.conversationId) : opaqueId(world.account!, `dm:${b0.conversationId}`));
+          let sendUsed = false;
+          // R04 / R5 / S1: 注册单次固定目标交付路由；当 skipTextMessageId 存在时仅续发未尝试附件，绝不重复发送正文
+          s.routes.set(deliveryTurn, async (provided, text, cancel, _sticker, _stickerFolder, attachRefs) => {
+            if (sendUsed || cancel?.aborted || provided !== deliveryTurn) return failed('交付路由已使用或失效');
+            sendUsed = true;
+            const verifyDeliveryTargetLive = (): { ok: true; replyTo?: string } | { ok: false; reason: string } => {
+              if (cancel?.aborted) return { ok: false, reason: '已取消' };
+              if (!s.isOnline()) return { ok: false, reason: '渠道已离线' };
+              if (!world.account || world.account !== b0.account) return { ok: false, reason: '登录账号已变更' };
+              const latest = store.getBinding(b0.bindingId);
+              if (!latest || latest.revoked) return { ok: false, reason: latest?.revokeReason || '绑定已撤销' };
+              const nowLive = Date.now();
+              if (latest.expiresAtMs <= nowLive) return { ok: false, reason: '绑定已过期' };
+              const ep = store.getIdentityEpoch(world.account, b0.conversationKind === 'group' ? b0.conversationId : undefined);
+              if (latest.identityEpoch !== ep) return { ok: false, reason: '身份代次已变更' };
+              return { ok: true, replyTo: latest.triggerRecalled ? undefined : latest.triggerMsgId };
+            };
+            const preTextCheck = verifyDeliveryTargetLive();
+            if (!preTextCheck.ok) return failed(`未发送：${preTextCheck.reason}`);
+            const cleanText = text.trim();
+            if (skipTextMessageId) {
+              if (!attachRefs?.length) return failed('没有待续发的附件');
+            } else if (!cleanText) {
+              return failed('交付文案为空');
+            }
+            const acquireUnitSlot = (): { ok: true } | { ok: false; reason: string } => {
+              const nowSlot = Date.now();
+              const s1 = reservation.lease.beginAttempt(nowSlot);
+              if (s1.ok) return { ok: true };
+              if (!effectiveLimits) return { ok: true };
+              const extra = effectiveLimits.reserveSend(1, nowSlot, { priority: 'delivery', deliveryReserve });
+              if (!extra.ok) return { ok: false, reason: extra.reason };
+              try {
+                const s2 = extra.lease.beginAttempt(nowSlot);
+                return s2.ok ? { ok: true } : { ok: false, reason: s2.reason };
+              } finally {
+                extra.lease.release();
+              }
+            };
+            const unitsOut: UnitDeliveryResult[] = [];
+            {
+              const finalTextCheck = verifyDeliveryTargetLive();
+              if (!finalTextCheck.ok) return failed(`未发送：${finalTextCheck.reason}`);
+              const replyTo = finalTextCheck.replyTo;
+              let sentMsgId: string | undefined = skipTextMessageId;
+              let textConfirmed = Boolean(skipTextMessageId);
+              if (!skipTextMessageId) {
+                const stepText = reservation.lease.beginAttempt(Date.now());
+                if (!stepText.ok) return failed('发送预算已耗尽');
+                world.deliveryUnitProgressListener?.({
+                  grantId,
+                  phase: 'attempting',
+                  unit: { unitId: textUnitId, kind: 'text', status: 'sending', attempts: 1 },
+                });
+                const textSendAt = Date.now();
+                deliveryLane?.markDeliveryTextPending?.(cleanText, textSendAt);
+                const txtReceipt = b0.conversationKind === 'group'
+                  ? await s.driver.send(b0.conversationId, replyTo, cleanText, cancel)
+                  : await s.driver.sendPrivate(b0.conversationId, cleanText, cancel);
+                const txtStatus = txtReceipt.kind === 'confirmed' ? 'accepted' : (txtReceipt.kind === 'unknown' ? 'unknown' : 'rejected');
+                const txtUnit = {
+                  unitId: textUnitId,
+                  kind: 'text' as const,
+                  status: txtStatus as 'accepted' | 'unknown' | 'rejected',
+                  attempts: 1,
+                  ...(txtReceipt.kind === 'confirmed' ? { messageId: txtReceipt.id } : {}),
+                  ...(txtReceipt.kind !== 'confirmed' ? { error: txtReceipt.kind } : {}),
+                };
+                unitsOut.push({ ...txtUnit, kind: 'image' }); // kept UnitDeliveryResult compatible
+                unitsOut[0] = txtUnit as unknown as UnitDeliveryResult;
+                world.deliveryUnitProgressListener?.({ grantId, phase: 'settled', unit: txtUnit });
+                if (txtReceipt.kind === 'confirmed') {
+                  deliveryLane?.recordDeliveryTextConfirmed?.(cleanText, textSendAt, txtReceipt.id, Date.now());
+                }
+                sentMsgId = txtReceipt.kind === 'confirmed' ? txtReceipt.id : undefined;
+                textConfirmed = txtReceipt.kind === 'confirmed';
+              }
+              if (!askConfirmOnly && attachRefs?.length && textConfirmed) {
+                const mediaUnits: MediaUnitInput[] = [];
+                for (let i = 0; i < attachRefs.length; i++) {
+                  const ref = attachRefs[i];
+                  const art = await activeChat.resolveArtifact(activeChat.proof().session, b0.conversationKind, opaqueConvId, ref, grantId);
+                  if (art.ok) {
+                    mediaUnits.push({ unitId: `u_${i + 1}`, artifactId: art.artifactId, kind: art.mediaKind, name: art.name, mime: art.mime, bytes: art.bytes, ...(art.preserveCustomMetadata ? { preserveCustomMetadata: true } : {}) });
+                  } else {
+                    unitsOut.push({ unitId: `u_${i + 1}`, kind: 'file', status: 'rejected', attempts: 0, error: art.error });
+                  }
+                }
+                if (mediaUnits.length) {
+                  const sendRes = await sendMediaUnits({
+                    driver: s.driver,
+                    transport: world.buildTransportConfig(),
+                    targetKind: b0.conversationKind,
+                    targetId: b0.conversationId,
+                    units: mediaUnits,
+                    replyTo: sentMsgId ?? replyTo,
+                    signal: cancel,
+                    checkBeforeSend: () => {
+                      const chk = verifyDeliveryTargetLive();
+                      return chk.ok ? { ok: true, replyTo: sentMsgId ?? chk.replyTo } : { ok: false, reason: chk.reason };
+                    },
+                    acquireSendSlot: acquireUnitSlot,
+                    onUnitAttempting: (u) => {
+                      world.deliveryUnitProgressListener?.({
+                        grantId,
+                        phase: 'attempting',
+                        unit: { unitId: u.unitId, artifactId: u.artifactId, kind: u.kind, status: 'sending', attempts: u.attempts },
+                      });
+                    },
+                    onUnitSettled: (u) => {
+                      if (u.status === 'accepted' && u.messageId) {
+                        deliveryLane?.recordDeliveryMediaConfirmed?.(u.messageId, u.kind, Date.now());
+                      }
+                      world.deliveryUnitProgressListener?.({
+                        grantId,
+                        phase: 'settled',
+                        unit: { unitId: u.unitId, artifactId: u.artifactId, kind: u.kind, status: u.status, attempts: u.attempts, ...(u.messageId ? { messageId: u.messageId } : {}), ...(u.error ? { error: u.error } : {}) },
+                      });
+                    },
+                    beforePlatformSendHook: world.beforePlatformSendHook,
+                  });
+                  for (const u of sendRes.results) {
+                    unitsOut.push(u);
+                  }
+                }
+              }
+              const okCount = unitsOut.filter(u => u.status === 'accepted').length;
+              const hasUnknown = unitsOut.some(u => u.status === 'unknown');
+              const overall = unitsOut.length > 0 && okCount === unitsOut.length ? 'accepted' : okCount > 0 ? 'partial' : hasUnknown ? 'unknown' : 'rejected';
+              return {
+                delivery: overall,
+                ...(overall === 'rejected' ? { failed: true as const } : {}),
+                ...(sentMsgId ? { messageId: sentMsgId } : {}),
+                items: unitsOut,
+                text: overall,
+              };
+            }
+          });
+          s.skips.set(deliveryTurn, (provided, reason) => {
+            if (sendUsed || provided !== deliveryTurn) return failed('交付路由已失效');
+            sendUsed = true;
+            return { text: reason ? `已跳过交付：${reason}` : '已跳过交付' };
+          });
+          try {
+            const turnRes = await activeChat.requestDeliveryTurn({
+              deliveryIds,
+              grantId,
+              turn: deliveryTurn,
+              conversation: { kind: b0.conversationKind, id: opaqueConvId, thread: null },
+              identityEpoch: b0.identityEpoch,
+              askConfirmationOnly: askConfirmOnly,
+              ...(skipTextMessageId ? { skipTextMessageId } : {}),
+            });
+            if (!turnRes.ok) {
+              return { ok: false, error: turnRes.error, rejectedBindings: flushRejected };
+            }
+            return {
+              ok: turnRes.delivery === 'accepted' || turnRes.delivery === 'partial' || turnRes.delivery === 'skipped',
+              error: turnRes.delivery === 'accepted' || turnRes.delivery === 'partial' ? undefined : turnRes.delivery,
+              rejectedBindings: flushRejected,
+            };
+          } finally {
+            reservation.lease.release();
+            s.routes.delete(deliveryTurn);
+            s.skips.delete(deliveryTurn);
+          }
+        };
+        // L1：按单即时回传，不再引入 5 秒跨单拼批延迟
+        return runFlush(validBindings.map(b => b.bindingId));
+      },
     };
   }
 
@@ -4022,6 +5800,7 @@ export class QQMoteWorld implements World {
         limitsConfigGroup(t),
         splitConfigGroup(t),
         dmConfigGroup(t),
+        proactiveConfigGroup(t),
         ambientConfigGroup(t),
         archiveConfigGroup(t),
         signatureConfigGroup(t),
@@ -4293,17 +6072,20 @@ export class QQMoteWorld implements World {
             for (const dm of this.single.dms.values()) dm.reset();
             this.single.budget.reset();
             this.single.ambient.reset();
+            this.proactiveLimits.clear();
             this.notices.clear();
             return t.reset;
           }
           if (this.standardHub) {
             if (this.standardHub.busy()) throw Error(t.busy);
             this.standardHub.resetAllLimits();
+            this.proactiveLimits.clear();
             this.notices.clear();
             return t.reset;
           }
           if (stdLanes().some(w => w.active || w.preparing || w.limits.backoff)) throw Error(t.busy);
           for (const w of stdLanes()) w.limits.reset();
+          this.proactiveLimits.clear();
           this.budget?.reset();
           return t.reset;
         },

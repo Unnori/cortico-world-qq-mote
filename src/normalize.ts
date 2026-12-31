@@ -12,6 +12,14 @@ export function idOf(value: unknown, signed = false): string | undefined {
 }
 
 export type Reason = 'mention' | 'name' | 'reply' | 'dm' | 'ambient' | 'followup';
+export interface LineImageSlot {
+  /** 1-based ordinary image slot within this single message (1..4). */
+  slot: number;
+  /** Valid HTTPS URL; empty string when the original image segment lacked a valid URL (still occupies slot). */
+  url: string;
+  fileId?: string;
+}
+
 export interface LineMedia {
   part: number;
   ordinal?: number;
@@ -23,6 +31,12 @@ export interface LineMedia {
   emojiId?: string;
   /** 从 QQ CDN URL 抠出的恒定 fileid（忽略轮换 rkey），供下载前查重 */
   fileId?: string;
+}
+
+/** Pure protocol-field check: only emojiId non-empty or subType != 0 counts as protocol sticker. */
+export function isProtocolStickerMeta(meta: { subType?: number; emojiId?: string }): boolean {
+  if (meta.emojiId) return true;
+  return meta.subType !== undefined && meta.subType !== 0;
 }
 
 export interface Line {
@@ -49,11 +63,16 @@ export interface Line {
   sharedPeer?: boolean;
   peerBot?: string;
   media?: LineMedia[];
+  imageSlots?: LineImageSlot[];
+  totalOrdinaryImages?: number;
+  imageSlotsTruncated?: boolean;
   forwards?: { part: number; id: string }[];
   /** 内部标记：合成通知轮（拍一拍/入群迎新），发送时不挂 [CQ:reply] 引用。 */
   noReplyQuote?: boolean;
   /** 内部标记：出站首气泡前置 @ 指定成员 QQ 号。 */
   mentionTarget?: string;
+  /** 内部标记：群聊发言人角色提示（仅用于初始化，查询时优先实时 verifyGroupAdminRealtime）。 */
+  senderRole?: 'owner' | 'admin' | 'member';
   /** 内部标记：LLM 通知轮不注入历史上下文。 */
   noContext?: boolean;
 }
@@ -300,16 +319,22 @@ export function normalize(event: Record<string, unknown>, group: string, self: s
   const profile = isRecord(event.sender) ? event.sender : {};
   if (profile.user_id !== undefined && idOf(profile.user_id) !== sender) return;
   const label = [profile.card, profile.nickname].find(v => typeof v === 'string' && v.trim() && v.trim() !== sender);
+  const senderRole = profile.role === 'owner' || profile.role === 'admin' || profile.role === 'member'
+    ? profile.role
+    : undefined;
   const line: Line = {
     id, sender: shared ? `shared:${self}` : sender, atMs: Number(event.time) * 1000,
     label: Array.from(redact(shared ? owner! : String(label ?? '群友'))).slice(0, 16).join(''),
     ...(shared ? { shared: true } : {}),
+    ...(senderRole ? { senderRole } : {}),
     parts: [], called: false, mention: false, intact: true,
   };
   const words = typeof wakeWords === 'string' ? wakeWords.split(/[,，]/).map(s => s.trim()).filter(Boolean) : [];
   let remaining = 900;
   let ordinal = 0;
+  let ordinaryImageCount = 0;
   let truncated = false;
+  if (event.truncated === true) line.imageSlotsTruncated = true;
   let text = '';
   const flush = () => {
     if (!text) return;
@@ -338,6 +363,22 @@ export function normalize(event: Record<string, unknown>, group: string, self: s
       continue;
     }
     if (type === 'at' && idOf(data.qq) === self) line.mention = true;
+    if (type === 'image') {
+      const rawUrl = typeof data.url === 'string' ? data.url : '';
+      const validUrl = rawUrl.length > 0 && rawUrl.length <= 4096 ? rawUrl : '';
+      const imgMeta = imageStickerMeta(data, validUrl);
+      if (!isProtocolStickerMeta(imgMeta)) {
+        ordinaryImageCount++;
+        line.totalOrdinaryImages = ordinaryImageCount;
+        if (ordinaryImageCount <= 4) {
+          (line.imageSlots ??= []).push({
+            slot: ordinaryImageCount,
+            url: validUrl,
+            ...(imgMeta.fileId ? { fileId: imgMeta.fileId } : {}),
+          });
+        }
+      }
+    }
     if (!remaining || line.parts.length >= 48) { truncated = true; continue; }
     if (type === 'at') {
       const target = idOf(data.qq);
@@ -439,7 +480,9 @@ export function normalizePrivate(event: Record<string, unknown>, peer: string, s
   };
   let remaining = 900;
   let ordinal = 0;
+  let ordinaryImageCount = 0;
   let truncated = false;
+  if (event.truncated === true) line.imageSlotsTruncated = true;
   let text = '';
   const flush = () => {
     if (!text) return;
@@ -461,6 +504,22 @@ export function normalizePrivate(event: Record<string, unknown>, peer: string, s
       if (!rid || line.reply) return;
       line.reply = rid;
       continue;
+    }
+    if (type === 'image') {
+      const rawUrl = typeof data.url === 'string' ? data.url : '';
+      const validUrl = rawUrl.length > 0 && rawUrl.length <= 4096 ? rawUrl : '';
+      const imgMeta = imageStickerMeta(data, validUrl);
+      if (!isProtocolStickerMeta(imgMeta)) {
+        ordinaryImageCount++;
+        line.totalOrdinaryImages = ordinaryImageCount;
+        if (ordinaryImageCount <= 4) {
+          (line.imageSlots ??= []).push({
+            slot: ordinaryImageCount,
+            url: validUrl,
+            ...(imgMeta.fileId ? { fileId: imgMeta.fileId } : {}),
+          });
+        }
+      }
     }
     if (!remaining || line.parts.length >= 48) { truncated = true; continue; }
     line.intact = false;

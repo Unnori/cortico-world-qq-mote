@@ -37,5 +37,10 @@
   "cancel":{"protocol":"chat-turn","v":1,"op":"cancel","session":"session-1","turn":"public-1"},
   "cancelResult":{"protocol":"chat-turn","v":1,"cancelled":true,"turn":"public-1"},
   "invalidate":{"protocol":"chat-turn","v":1,"op":"invalidate-message","version":1,"session":"session-1","namespace":"garden.people.v1","platform":"garden","instance":"demo","account":"login-a","conversation":{"kind":"dm","id":"inbox-9","thread":null},"message":"msg-43"},
-  "invalidated":{"protocol":"chat-turn","v":1,"ok":true}
+  "invalidated":{"protocol":"chat-turn","v":1,"ok":true},
+  "resolveArtifact":{"protocol":"chat-turn","v":1,"op":"resolve-artifact","session":"session-1","sessionKey":"sess-a","conversationKind":"group","conversationId":"hall","ref":"A1"},
+  "resolveArtifactResult":{"protocol":"chat-turn","v":1,"ok":true,"artifactId":"art-1","name":"sample.png","mime":"image/png","mediaKind":"image","sizeBytes":128,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"},
+  "deliveryTurn":{"protocol":"chat-turn","v":1,"op":"delivery-turn","session":"session-1","deliveryId":"dlv-1","askConfirmationOnly":false},
+  "deliveryTurnResult":{"protocol":"chat-turn","v":1,"ok":true,"deliveryId":"dlv-1","text":"Done","attachments":["A1"],"tools":["garden_answer"],"askConfirmationOnly":false,"delivery":"queued"},
+  "messageRevoked":{"protocol":"chat-turn","v":1,"op":"message-revoked","session":"session-1","message":"msg-43"}
 }

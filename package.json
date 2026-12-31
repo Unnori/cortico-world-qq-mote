@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-qq-mote",
-  "version": "1.0.0",
+  "version": "1.2.1",
   "type": "module",
   "description": "QQ groups and allowlisted DMs over OneBot v11, with standard delivery or negotiated chat-turn/1 isolation.",
   "author": "云纪 & 云洄",
@@ -43,13 +43,13 @@
       "unofficial-api"
     ],
     "icon": "assets/icon.png",
-    "webUiClient": "dist/webui-81190a07fd3f.js",
+    "webUiClient": "dist/webui-489834899a69.js",
     "describe": "describe.json",
     "webUiStyle": "dist/webui-5ca76015e845.css"
   },
   "files": [
     "assets/icon.png",
-    "dist/webui-81190a07fd3f.js",
+    "dist/webui-489834899a69.js",
     "dist/webui-5ca76015e845.css",
     "src",
     "describe.json",

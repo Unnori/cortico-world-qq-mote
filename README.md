@@ -33,7 +33,7 @@
   </picture>
 </p>
 
-> **Cortico 分层与标签**：`kind = "world"` · `api = 6` · Tags：`im` · `qq` · `external-setup` · `unofficial-api` · 正式版 `1.0.0` · 验证宿主 `0.2.21`
+> **Cortico 分层与标签**：`kind = "world"` · `api = 6` · Tags：`im` · `qq` · `external-setup` · `unofficial-api` · 当前版本 `1.2.1` · 验证宿主 `0.2.21`
 
 ---
 
@@ -45,14 +45,15 @@
 
 ## ✨ 核心能力
 
-- **标准与独立双轨交付**：既可独立搭配 Cormini、CortiV 等普通 Bot 走跨通道 FIFO 串行的标准主会话，也可与 `cortico-bot-mote` `1.0.0` 自动协商 `chat-turn/1` 独立对话，并在「QQ 通道」面板直接切换交付方式。
+- **标准与独立双轨交付**：既可独立搭配 CorMini、CortiV 等普通 Bot 走跨通道 FIFO 串行的标准主会话，也可与 `cortico-bot-mote` `1.2.1` 自动协商 `chat-turn/1` 独立对话，并在「QQ 通道」面板直接切换交付方式。
+- **桌面/控制台主动发 QQ 消息**：在非 QQ 现场回合下，Coo 可通过 `qqmote_targets` 查看白名单授权的群聊与好友，再用 `qqmote_send` 按群号、QQ 号、群名、好友备注或昵称主动发送消息；「策略与偏好 → 主动发消息」仅展示首页已配置的白名单好友与监听群，支持「全部白名单」或「逐项勾选」（热生效），标准模式群聊回合自动拦截跨群调用。
 - **拍一拍与入群迎新**：群内被拍一拍或有新成员入群时，可分别设为关闭、零模型调用的固定短语随机回复（自动记为本号回声），或调用模型即时生成（可选是否附带近期群聊背景）。
 - **消息撤回止损闭环**：收到群聊或私聊撤回通知后，即时撤掉未发出的防抖唤醒与排队轮次、清理现场缓冲与本地 7 天流水账对应文本，并经 `invalidate-message` 通知 Bot 停用关联记忆证据。
 - **贴近真人群聊的轻互动**：内置 260+ QQ 原生小黄脸与商城大表情语义解码；首轮确认回复后开启 35 秒同人追听；`qqmote_skip` 支持不发文字只贴轻量回应表情；日常短回复支持独立热生效「分段发送」（最多 2–6 条，共号默认整条发送）；入站 GIF 自动拼出 2×2 四帧预览送入视觉模型。
 
 ## 🚀 30 秒连接第一个群
 
-在已有 Bot 的部署中挂载 World 包 `cortico-world-qq-mote`（ID `qqmote`），默认关闭。可独立搭配普通 Bot，也可搭配推荐搭档 `cortico-bot-mote` `1.0.0` 获得逐轮隔离、群友卡与撤回记忆联动。
+在已有 Bot 的部署中挂载 World 包 `cortico-world-qq-mote`（ID `qqmote`），默认关闭。可独立搭配普通 Bot，也可搭配推荐搭档 `cortico-bot-mote` `1.2.1` 获得逐轮隔离、群友卡与撤回记忆联动。
 
 1. 准备本机 OneBot v11 正向 WebSocket 服务（默认预填 `ws://127.0.0.1:3001`，也支持简写 `127.0.0.1:3001` / `localhost:3001`）。
 2. 直接开启 World 并打开 **QQ 通道 → OneBot 连接与状态**：如 NapCat 设了鉴权密钥，直接填入「鉴权密钥」输入框（自动写入部署 `.env` 的 `CORTICO_QQMOTE_TOKEN`）；无密钥留空即可。点击「保存并启用连接」后，未填的登录 QQ 号会自动绑定并在线识别当前 Bot 交付方式（默认 `auto`）。
@@ -133,6 +134,7 @@
 | `groupIds`、`listenGroups` | 主群号字符串与监听群数组；缺省沿用主群，`[]` 停止群监听。 |
 | `expectedSelfId` | 多群、附加群或私聊必填；登录号不符立即停止连接。 |
 | `dm.enabled`、`dm.allowUsers` | 默认关闭；仅接白名单对端，默认每 10 分钟 20 次，私聊补史默认关闭。 |
+| `proactive.enabled`、`filterMode`、`allowGroups`、`allowUsers`、`allowUnlisted` | 主动发消息热生效配置：默认开启且 `filterMode` 为 `all`（跟随首页监听群与私聊白名单好友），可切 `custom` 逐项勾选；`allowUnlisted` 默认关闭（开启后允许填任意数字号码并指定 `targetType`）。 |
 | `dedicatedLogin`、`sharedAccount` | 专用登录与共号开关均默认关闭；共号优先于专用声明，需逐群核对伙伴授权。 |
 | `ignoreUsers`、`sharedBotPeers` | 免唤醒名单仅控唤醒、不决定身份；第三方共号命中 Bot 特征的消息不唤醒、不作记忆证据。 |
 | `wakeWords`、`wakeOnReply`、`backfill` | 唤醒词默认空；引用唤醒与群补史默认开启（受历史分区约束）。 |
@@ -161,6 +163,8 @@
 | `qqmote_skip` | 工具 · `flow` | 决定本轮不发文字直接结束；可选 `react` 仅贴一个轻量表情（`like` / `heart` / `laugh` / `doge` / `ok` / `party` / `hug`）。 |
 | `qqmote_summary` | 工具 · `read` | 只读查看本群今天、昨天或近 7 天已整理的阶段摘要（需开启流水账且在直唤群聊可用）。 |
 | `qqmote_search` | 工具 · `read` | 按关键词或发言人检索本群近 7 天纯文字流水账，物理隔离于当前群。 |
+| `qqmote_targets` | 工具 · `read` | 只读查看已授权主动发消息的 QQ 群与好友名单（群名/群号、备注/昵称/QQ 号），默认仅限白名单目标。 |
+| `qqmote_send` | 工具 · `act` | 在非 QQ 现场回合按群号、QQ 号、群名或好友备注/昵称主动发送一条 QQ 消息（可附本地表情）。 |
 | `qqmote.scene` | 事件 · `snapshot` | 携带当前唤醒现场与至多 4 个附件。 |
 | `qqmote.result` | 事件 | 记录独立对话回执与各阶段耗时指标。 |
 | `qqmote.start` | 内部事件 | 仅归档的本次启动标记，用于核对能力公告。 |

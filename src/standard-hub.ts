@@ -210,6 +210,41 @@ abstract class StandardLaneBase {
   setBackoff(active: boolean) { this.limits.backoff = active; }
   resetLimits() { this.limits.reset(); }
   clearEchoes() { this.echoes?.clear(); }
+  markProactivePending(outgoing: string, raw: string, at = Date.now()): void {
+    try { this.echoes?.markPair(outgoing, raw, at); } catch { /* ignore */ }
+  }
+  recordProactiveConfirmed(
+    outgoing: string,
+    raw: string,
+    sentAt: number,
+    msgId: string,
+    kind: 'group' | 'dm',
+    targetId: string,
+    hasImage = false,
+    confirmedAt = Date.now(),
+  ): void {
+    if (!msgId) return;
+    try { this.echoes?.markPair(outgoing, raw, sentAt, msgId); } catch { /* ignore */ }
+    this.sent.delete(msgId);
+    this.sent.set(msgId, confirmedAt);
+    if (this.sent.size > 500) this.sent.delete(this.sent.keys().next().value!);
+    const botLine: Line = {
+      id: msgId, sender: this.hub.deps.self, label: '你', atMs: Math.floor(confirmedAt / 1000) * 1000,
+      parts: hasImage ? [raw, '[表情]'] : [raw], called: false, bot: true, mention: false, intact: !hasImage,
+    };
+    this.buffer.acceptBotEcho(botLine, confirmedAt);
+    if (this.hasDelivered) this.lastDeliveredAtMs = confirmedAt;
+    if (kind === 'group' && this.hub.deps.ctx.cfg.archive?.enabled) {
+      try { this.hub.deps.archive.appendMessage(this.hub.bucket(this.scope), targetId, botLine); } catch { /* ignore */ }
+    }
+  }
+  recordProactiveStickerConfirmed(msgId: string, confirmedAt = Date.now()): void {
+    if (!msgId) return;
+    this.sent.delete(msgId);
+    this.sent.set(msgId, confirmedAt);
+    if (this.sent.size > 500) this.sent.delete(this.sent.keys().next().value!);
+    this.buffer.remove(msgId);
+  }
   markDelivered(rowIds: readonly string[], triggerMsgId: string, atMs: number) {
     this.hasDelivered = true;
     this.lastDeliveredId = triggerMsgId;
@@ -361,7 +396,7 @@ export class StandardGroupLane extends StandardLaneBase implements Lane {
       isDm: false, timezone: ctx.timezone,
     });
     const at = Date.now();
-    if (!this.listening() || !this.limits.claimSend(at)) return false;
+    if (!this.listening() || !this.limits.claimSend(at, { priority: 'normal', deliveryReserve: 0 })) return false;
     try { this.echoes?.markPair(outgoing, bodyText, at); } catch { return false; }
     const receipt = await driver.send(this.group, undefined, outgoing, undefined, undefined, mentionUser);
     if (receipt.kind !== 'confirmed') return false;
@@ -525,7 +560,7 @@ export class StandardDmLane extends StandardLaneBase {
         isDm: true, timezone: ctx.timezone,
       });
       const at = Date.now();
-      if (!this.listening() || !this.limits.claimSend(at)) return;
+      if (!this.listening() || !this.limits.claimSend(at, { priority: 'normal', deliveryReserve: 0 })) return;
       try { this.echoes?.markPair(outgoing, bodyText, at); } catch { return; }
       const receipt = await driver.sendPrivate(this.peer, outgoing);
       if (receipt.kind !== 'confirmed') return;
@@ -1078,7 +1113,7 @@ export class StandardHub {
     const wantSplit = plan.chunks.length >= 2;
     const want = rawSeparate ? 2 : plan.chunks.length;
     if (!canSend()) return failed('未发送：现场已失效');
-    const reservation = lane.limits.reserveSend(want, Date.now());
+    const reservation = lane.limits.reserveSend(want, Date.now(), { priority: 'normal', deliveryReserve: 0 });
     if (!reservation.ok) {
       host.log.emit('info', '回复发送受限', {
         event: 'send-limited',
@@ -1365,6 +1400,15 @@ export class StandardHub {
 
   allLanes(): StandardLaneBase[] {
     return [...this.groupLanes(), ...this.dms.values()];
+  }
+
+  hasActiveGroupRoute(): boolean {
+    return Boolean(this.active && this.active.kind === 'group' && this.active.delivered && !this.active.revoked);
+  }
+
+  findLane(kind: 'group' | 'dm', id: string): StandardLaneBase | undefined {
+    if (kind === 'dm') return this.dms.get(id);
+    return this.groupLanes().find(l => l.group === id);
   }
 
   busy(): boolean {

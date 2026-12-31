@@ -72,5 +72,12 @@ for (status of ['queued','partial','unknown','rejected','timeout','looks good'])
 assert.equal(actions.length, 7);
 for (const text of ['OK', '{"delivery":"accepted"}', '{"protocol":"chat-turn","v":2,"delivery":"accepted"}'])
   assert.equal(deliveryOf({text}), 'unknown');
+// 1.1 capability negotiation & short-ref compatibility assertions
+const v11Ops = ['resolveArtifact', 'resolveArtifactResult', 'deliveryTurn', 'deliveryTurnResult', 'messageRevoked'];
+for (const key of v11Ops) assert.equal(example[key].protocol, 'chat-turn', key);
+assert.match(example.resolveArtifact.ref, /^[AP]\d+$/);
+assert.equal(example.deliveryTurnResult.delivery, 'queued');
+assert.equal(Object.hasOwn(example.delivery, 'items'), false, 'base delivery stays compatible with 1.0 schema');
+assert.equal(deliveryOf({text: JSON.stringify({protocol:'chat-turn',v:1,delivery:'partial',items:[{unitId:'u_1',kind:'image',status:'accepted',attempts:1},{unitId:'u_2',kind:'image',status:'unknown',attempts:1}]})}), 'partial');
 console.log('chat-turn/1 OK:', implementation.package, implementation.version, implementation.identity, implementation.namespace, tool.name,
-  '· archive, isolation, target, replay, expiry, cancellation, delivery');
+  '· archive, isolation, target, replay, expiry, cancellation, delivery, v1.1-extensions');

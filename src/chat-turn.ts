@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync,mkdirSync,readFileSync,renameSync,writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CognitionRequest,CognitionResult,EventEnvelope,WorldHost } from 'cortico/core/types.ts';
@@ -9,7 +9,7 @@ import { opaqueId,type Scene } from './scene.ts';
 
 const protocol='chat-turn',v=1;
 const namespace='onebot.qq.opaque.v1',platform='qq',instance='onebot-v11';
-const capabilities=['history','receipt','warm','ambient','followup','skip','stickers','legacy-keys','legacy-tasks','archive','member-actors','local-detail','invalidate-message'];
+const capabilities=['history','receipt','warm','ambient','followup','skip','stickers','legacy-keys','legacy-tasks','archive','member-actors','local-detail','invalidate-message','attachments','deferred-delivery','room-policy'];
 const recentOffers=new WeakMap<WorldHost,{run:string;offer:string}>();
 const auxiliary={qqmote_skip:'skip',qqmote_summary:'archive',qqmote_search:'archive'};
 function requireValid(ok:unknown):asserts ok { if(!ok) throw Error('聊天能力核对失败，请检查本次运行公告与交付模式'); }
@@ -108,6 +108,122 @@ export class ChatLink {
   constructor(private host:WorldHost,private session:string,private generation:string,
     private capabilities:string[],readonly maxSlots:number) {}
   has(name:string) { return this.capabilities.includes(name); }
+  get negotiatedCapabilities() { return [...this.capabilities]; }
+  get supportsAttachments() { return this.has('attachments'); }
+  get supportsDeferredDelivery() { return this.has('deferred-delivery'); }
+  get supportsRoomPolicy() { return this.has('room-policy'); }
+  async resolveArtifact(sessionKey:string,conversationKind:'group'|'dm',conversationId:string,ref:string,grantId?:string):Promise<
+    {ok:true;artifactId:string;name:string;mime:string;mediaKind:'image'|'audio'|'video'|'file';sizeBytes:number;sha256:string;bytes:Buffer;preserveCustomMetadata?:boolean}
+    |{ok:false;error:string}> {
+    if(!this.has('attachments') || !this.host.cognition) return {ok:false,error:'当前连接未协商 attachments 能力'};
+    try {
+      const res=await this.host.cognition.request({brief:JSON.stringify({
+        ...this.base(),op:'resolve-artifact',sessionKey,conversationKind,conversationId,ref,
+        ...(grantId?{grantId}:{}),
+      })});
+      if('error' in res) return {ok:false,error:res.error};
+      const data=parse(res);
+      if(data.ok!==true || typeof data.base64!=='string' || typeof data.name!=='string' || typeof data.mime!=='string') {
+        return {ok:false,error:'成果引用解析返回无效'};
+      }
+      // R09: 先限制 base64 长度再解码，并复核 sizeBytes / sha256 / 常见魔数
+      const maxDecoded = 50 * 1024 * 1024;
+      const maxBase64 = Math.ceil(maxDecoded * 4 / 3) + 16;
+      if(data.base64.length > maxBase64) return {ok:false,error:'成果载荷超过大小上限'};
+      const bytes=Buffer.from(data.base64,'base64');
+      if(bytes.length > maxDecoded) return {ok:false,error:'成果字节超过大小上限'};
+      if(typeof data.sizeBytes==='number' && Number.isSafeInteger(data.sizeBytes) && data.sizeBytes !== bytes.length) {
+        return {ok:false,error:'成果字节长度与声明不一致'};
+      }
+      if(typeof data.sha256!=='string' || !/^[a-f0-9]{64}$/.test(data.sha256)) {
+        return {ok:false,error:'成果缺少有效摘要'};
+      }
+      const actualSha=createHash('sha256').update(bytes).digest('hex');
+      if(actualSha !== data.sha256) {
+        return {ok:false,error:'成果字节摘要校验失败'};
+      }
+      const mime=data.mime.toLowerCase();
+      const magicOk =
+        (mime==='image/png' ? bytes.length>=8 && bytes.subarray(0,8).equals(Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a])) :
+        mime==='image/jpeg' ? bytes.length>=3 && bytes[0]===0xff && bytes[1]===0xd8 && bytes[2]===0xff :
+        mime==='image/gif' ? bytes.length>=6 && ['GIF87a','GIF89a'].includes(bytes.subarray(0,6).toString('latin1')) :
+        mime==='image/webp' ? bytes.length>=12 && bytes.subarray(0,4).toString('latin1')==='RIFF' && bytes.subarray(8,12).toString('latin1')==='WEBP' :
+        mime==='application/pdf' ? bytes.length>=5 && bytes.subarray(0,5).toString('latin1')==='%PDF-' :
+        true);
+      if(!magicOk) return {ok:false,error:'成果内容魔数与声明 MIME 不匹配'};
+      return {
+        ok:true,
+        artifactId:String(data.artifactId??ref),
+        name:data.name,
+        mime:data.mime,
+        mediaKind:(data.mediaKind==='image'||data.mediaKind==='audio'||data.mediaKind==='video'?data.mediaKind:'file'),
+        sizeBytes:bytes.length,
+        sha256:actualSha,
+        ...(data.preserveCustomMetadata === true ? { preserveCustomMetadata: true } : {}),
+        bytes,
+      };
+    } catch { return {ok:false,error:'解析成果引用失败'}; }
+  }
+  async notifyMessageRevoked(rawMsgId:string,opts?:{conversationKind:'group'|'dm';opaqueConvId:string;identityEpoch?:number;publishedMessageId?:string}) {
+    if(!this.host.cognition || !this.has('room-policy')) return false;
+    try {
+      await this.host.cognition.request({brief:JSON.stringify({
+        ...this.base(),op:'message-revoked',message:rawMsgId,
+        ...(opts?{
+          conversation:{kind:opts.conversationKind,id:opts.opaqueConvId,thread:null},
+          version:1,
+          ...(opts.identityEpoch!==undefined?{identityEpoch:opts.identityEpoch}:{}),
+          ...(opts.publishedMessageId?{publishedMessageId:opts.publishedMessageId}:{}),
+        }:{}),
+      })});
+      return true;
+    } catch { return false; }
+  }
+  async requestDeliveryTurn(input:string|{
+    deliveryIds:string[];
+    grantId:string;
+    turn:string;
+    conversation:{kind:'group'|'dm';id:string;thread:null};
+    identityEpoch:number;
+    askConfirmationOnly?:boolean;
+    skipTextMessageId?:string;
+  },askConfirmationOnly=false) {
+    if(!this.has('deferred-delivery') || !this.host.cognition) return {ok:false as const,error:'deferred_delivery_unsupported'};
+    const params=typeof input==='string'
+      ? {deliveryIds:[input],grantId:`dlv_${randomUUID()}`,turn:`dt_${randomUUID()}`,conversation:undefined,identityEpoch:1,askConfirmationOnly,skipTextMessageId:undefined}
+      : {...input,askConfirmationOnly:input.askConfirmationOnly??askConfirmationOnly};
+    const replyTicket=randomUUID();
+    const live={turn:params.turn,abort:new AbortController(),used:false};
+    this.tickets.set(replyTicket,live);
+    try {
+      const res=await this.host.cognition.request({
+        tools:['qqmote_reply','qqmote_skip'],
+        brief:JSON.stringify({
+          ...this.base(),op:'delivery-turn',
+          deliveryIds:params.deliveryIds,
+          deliveryId:params.deliveryIds[0],
+          grantId:params.grantId,
+          turn:params.turn,
+          replyTicket,
+          ...(params.conversation?{conversation:params.conversation}:{}),
+          identityEpoch:params.identityEpoch,
+          askConfirmationOnly:params.askConfirmationOnly,
+          ...(params.skipTextMessageId?{skipTextMessageId:params.skipTextMessageId}:{}),
+        }),
+      });
+      if('error' in res) return {ok:false as const,error:res.error};
+      const data=parse(res);
+      if(data.ok!==true) return {ok:false as const,manualPending:data.manualPending===true,error:String(data.error??'delivery_turn_rejected')};
+      return {
+        ok:true as const,
+        deliveryId:String(data.deliveryId??params.deliveryIds[0]),
+        delivery:typeof data.delivery==='string'?data.delivery:'accepted',
+        manualPending:data.manualPending===true,
+        askConfirmationOnly:data.askConfirmationOnly===true,
+      };
+    } catch { return {ok:false as const,error:'delivery_turn_failed'}; }
+    finally { live.abort.abort(); this.tickets.delete(replyTicket); }
+  }
   liveOnly(triggerKey:string) { return !this.history || this.rebuilt.has(triggerKey); }
   get fenced() { return !this.history || !!this.storage?.next.fenced; }
   get fencedAtMs() { return this.storage?.next.fencedAtMs ?? 0; }

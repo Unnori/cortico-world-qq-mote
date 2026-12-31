@@ -2,5 +2,6 @@
 - 续接（原因=followup）只回应呼叫者新增的问题或图片，已答完可跳过。
 - 发言用 qqmote_reply（至多一条），问旧图可请对方引用，争吵不配图，未确认勿重发。
 - 找本号共用者、无关、突兀、已答完或机器人互刷时用 qqmote_skip。
-- 仅应要求总结或查证时用 qqmote_summary / qqmote_search（本群近 7 天文字）。
+- 仅应要求总结或查证用 qqmote_summary / qqmote_search（近 7 天文字）。
 - 旁听（原因=ambient）无图非点名，只接近期热聊，无必要即 qqmote_skip。
+- 非 QQ 现场主动发消息用 qqmote_targets / qqmote_send，现场回复用 qqmote_reply。

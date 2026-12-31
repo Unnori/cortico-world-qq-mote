@@ -280,10 +280,22 @@ async function convert(type: Source['type'], data: Buffer, rawDigest: string, ma
   if (type === 'file' && head.startsWith('%PDF-')) return [{ mime: 'application/pdf', bytes: data, digest: rawDigest }];
 }
 
+export interface RawMediaCaptureEntry {
+  rawBytes: Buffer;
+}
+
+export type FullSlotImageResult =
+  | { ok: true; bytes: Uint8Array; mime: 'image/png'; width: number; height: number }
+  | { ok: false; errorCode: 'slot_missing_or_failed' | 'animated_unsupported' | 'oversize_or_invalid'; reason: string };
+
 export interface AttachmentOptions {
   scope?: string;
   cache?: MediaCache;
   request?: typeof fetch;
+  /** Optional turn-local raw byte capture map (url -> Buffer) to reuse the single download. */
+  captureUrls?: ReadonlySet<string>;
+  capturedRawByUrl?: Map<string, RawMediaCaptureEntry>;
+  sharedByteBudget?: { left: number };
 }
 
 /** 仅在合格唤醒时并行下载与转码，支持长图切片与按 scope 短时缓存，严守 4 附件 / 10 MB 总上限。 */
@@ -318,6 +330,9 @@ export async function attachments(
       if (!budget.left) return;
       const data = await readMedia(item, budget, AbortSignal.any([signal, AbortSignal.timeout(2_500)]), request);
       if (!data?.length || signal.aborted) return;
+      if (item.type === 'image' && opts.captureUrls?.has(item.url) && opts.capturedRawByUrl) {
+        opts.capturedRawByUrl.set(item.url, { rawBytes: data });
+      }
       const digest = createHash('sha256').update(data).digest('hex');
       const parts = await convert(item.type, data, digest, perImageSliceCap);
       if (!parts?.length || !parts.every(p => model.accepts(p.mime)) || signal.aborted) return;
@@ -331,7 +346,7 @@ export async function attachments(
   };
 
   // 所有附件共享同一份 10MB 字节预算，防止 4 张并发大图吃满 40MB 内存。
-  const sharedBudget = { left: MAX_BYTES };
+  const sharedBudget = opts.sharedByteBudget ?? { left: MAX_BYTES };
   const imageJobs: Promise<void>[] = [];
   const otherIndices: number[] = [];
   for (let i = 0; i < list.length; i++) {
@@ -372,4 +387,71 @@ export async function attachments(
     }
   }
   return blobs;
+}
+
+/**
+ * On-demand full-frame oriented PNG reader for a verified message image slot.
+ * Reuses bytes captured in the current turn, never returns tall-image slices or animated GIF grids,
+ * and enforces the same HTTPS/CDN allowlist, magic header, pixel cap, and 10 MB turn budget.
+ */
+export async function readFullImageForSlot(params: {
+  url: string;
+  capturedRawByUrl: Map<string, RawMediaCaptureEntry>;
+  budget: { left: number };
+  signal: AbortSignal;
+  request?: typeof fetch;
+}): Promise<FullSlotImageResult> {
+  const { url, capturedRawByUrl, budget, signal, request = fetch } = params;
+  if (!url) {
+    return { ok: false, errorCode: 'slot_missing_or_failed', reason: '图片缺少有效下载地址' };
+  }
+  let raw = capturedRawByUrl.get(url)?.rawBytes;
+  if (!raw) {
+    if (signal.aborted) {
+      return { ok: false, errorCode: 'slot_missing_or_failed', reason: '读取已取消' };
+    }
+    if (!budget.left) {
+      return { ok: false, errorCode: 'oversize_or_invalid', reason: '本轮图片总大小超过 10 MB 上限，请精简后重发' };
+    }
+    let downloaded: Buffer | undefined;
+    try {
+      const dlSignal = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
+      downloaded = await readMedia({ part: 0, type: 'image', url }, budget, dlSignal, request);
+    } catch {
+      return { ok: false, errorCode: 'slot_missing_or_failed', reason: '图片下载失败或超时' };
+    }
+    if (!downloaded?.length) {
+      if (!budget.left) {
+        return { ok: false, errorCode: 'oversize_or_invalid', reason: '本轮图片总大小超过 10 MB 上限，请精简后重发' };
+      }
+      return { ok: false, errorCode: 'slot_missing_or_failed', reason: '图片无法下载或来源不受允许' };
+    }
+    raw = downloaded;
+    capturedRawByUrl.set(url, { rawBytes: raw });
+  }
+  const head = raw.toString('latin1', 0, 12);
+  if (!/^(?:\xff\xd8\xff|\x89PNG\r\n\x1a\n|GIF8[79]a|RIFF[\s\S]{4}WEBP)/.test(head)) {
+    return { ok: false, errorCode: 'slot_missing_or_failed', reason: '图片格式无效或内容已损坏' };
+  }
+  try {
+    const { default: sharp } = await import('sharp');
+    const image = sharp(raw, { limitInputPixels: 24_000_000, pages: 1, failOn: 'error' });
+    const meta = await image.metadata();
+    if ((meta.pages ?? 1) > 1) {
+      return { ok: false, errorCode: 'animated_unsupported', reason: '动图不支持作为参考图，请改用静态图片' };
+    }
+    if (!meta.width || !meta.height || Math.max(meta.width, meta.height) > 12_000) {
+      return { ok: false, errorCode: 'oversize_or_invalid', reason: '图片尺寸超出允许上限' };
+    }
+    const png = await image.autoOrient().png().toBuffer({ resolveWithObject: true });
+    return {
+      ok: true,
+      bytes: new Uint8Array(png.data.buffer, png.data.byteOffset, png.data.byteLength),
+      mime: 'image/png',
+      width: png.info.width,
+      height: png.info.height,
+    };
+  } catch {
+    return { ok: false, errorCode: 'slot_missing_or_failed', reason: '图片解码失败或内容已损坏' };
+  }
 }

@@ -9,7 +9,10 @@
     {"$ref":"#/definitions/turn"}, {"$ref":"#/definitions/receipt"},
     {"$ref":"#/definitions/cancel"}, {"$ref":"#/definitions/cancelResult"},
     {"$ref":"#/definitions/invalidate"}, {"$ref":"#/definitions/invalidated"},
-    {"$ref":"#/definitions/delivery"}
+    {"$ref":"#/definitions/delivery"},
+    {"$ref":"#/definitions/resolveArtifact"}, {"$ref":"#/definitions/resolveArtifactResult"},
+    {"$ref":"#/definitions/deliveryTurn"}, {"$ref":"#/definitions/deliveryTurnResult"},
+    {"$ref":"#/definitions/messageRevoked"}
   ],
   "definitions": {
     "id":{"type":"string","maxLength":192,"pattern":"^[^\\u0000-\\u001f\\u007f]+$","not":{"pattern":"^\\s*$"}},
@@ -156,9 +159,85 @@
       "type":"object","required":["protocol","v","ok"],"additionalProperties":false,
       "properties":{"protocol":{"const":"chat-turn"},"v":{"const":1},"ok":{"const":true}}
     },
+    "deliveryUnit":{
+      "type":"object","required":["unitId","kind","status","attempts"],"additionalProperties":false,
+      "properties":{
+        "unitId":{"$ref":"#/definitions/token"},
+        "artifactId":{"$ref":"#/definitions/id"},
+        "kind":{"enum":["text","image","audio","video","file","sticker"]},
+        "status":{"enum":["accepted","queued","rejected","unknown","skipped","partial"]},
+        "attempts":{"type":"integer","minimum":0},
+        "messageId":{"$ref":"#/definitions/id"},
+        "error":{"type":"string","maxLength":256}
+      }
+    },
     "delivery":{
       "type":"object","required":["protocol","v","delivery"],"additionalProperties":false,
-      "properties":{"protocol":{"const":"chat-turn"},"v":{"const":1},"delivery":{"enum":["accepted","queued","rejected","partial","unknown"]}}
+      "properties":{
+        "protocol":{"const":"chat-turn"},"v":{"const":1},
+        "delivery":{"enum":["accepted","queued","rejected","partial","unknown"]},
+        "messageId":{"$ref":"#/definitions/id"},
+        "items":{"type":"array","maxItems":8,"items":{"$ref":"#/definitions/deliveryUnit"}}
+      }
+    },
+    "resolveArtifact":{
+      "allOf":[{"$ref":"#/definitions/request"}],"required":["sessionKey","conversationKind","conversationId","ref"],
+      "properties":{
+        "op":{"const":"resolve-artifact"},
+        "sessionKey":{"$ref":"#/definitions/id"},
+        "grantId":{"$ref":"#/definitions/token"},
+        "conversationKind":{"enum":["group","dm"]},
+        "conversationId":{"$ref":"#/definitions/id"},
+        "ref":{"type":"string","pattern":"^[AP]\\d{1,4}$"}
+      }
+    },
+    "resolveArtifactResult":{
+      "type":"object","required":["protocol","v","ok"],"additionalProperties":false,
+      "properties":{
+        "protocol":{"const":"chat-turn"},"v":{"const":1},"ok":{"type":"boolean"},
+        "artifactId":{"$ref":"#/definitions/id"},"name":{"type":"string","maxLength":128},
+        "mime":{"type":"string","maxLength":128},"mediaKind":{"enum":["image","audio","video","file"]},
+        "sizeBytes":{"type":"integer","minimum":0},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+        "base64":{"type":"string"},"error":{"type":"string","maxLength":256}
+      }
+    },
+    "deliveryTurn":{
+      "allOf":[{"$ref":"#/definitions/request"}],
+      "properties":{
+        "op":{"const":"delivery-turn"},
+        "deliveryId":{"$ref":"#/definitions/id"},
+        "deliveryIds":{"type":"array","minItems":1,"maxItems":8,"items":{"$ref":"#/definitions/id"}},
+        "grantId":{"$ref":"#/definitions/token"},
+        "turn":{"$ref":"#/definitions/token"},
+        "replyTicket":{"allOf":[{"$ref":"#/definitions/token"},{"minLength":24}]},
+        "conversation":{"$ref":"#/definitions/room"},
+        "identityEpoch":{"type":"integer","minimum":1},
+        "askConfirmationOnly":{"type":"boolean"}
+      },
+      "anyOf":[{"required":["deliveryId"]},{"required":["deliveryIds"]}]
+    },
+    "deliveryTurnResult":{
+      "type":"object","required":["protocol","v","ok","delivery"],"additionalProperties":false,
+      "properties":{
+        "protocol":{"const":"chat-turn"},"v":{"const":1},"ok":{"type":"boolean"},
+        "deliveryId":{"$ref":"#/definitions/id"},"text":{"type":"string","maxLength":4000},
+        "attachments":{"type":"array","maxItems":4,"items":{"type":"string","maxLength":64}},
+        "tools":{"type":"array","maxItems":4,"items":{"$ref":"#/definitions/token"}},
+        "askConfirmationOnly":{"type":"boolean"},"manualPending":{"type":"boolean"},
+        "delivery":{"enum":["accepted","queued","rejected","partial","unknown","skipped","cancelled"]},
+        "error":{"type":"string","maxLength":256}
+      }
+    },
+    "messageRevoked":{
+      "allOf":[{"$ref":"#/definitions/request"}],"required":["message"],
+      "properties":{
+        "op":{"const":"message-revoked"},
+        "message":{"$ref":"#/definitions/id"},
+        "publishedMessageId":{"$ref":"#/definitions/id"},
+        "conversation":{"$ref":"#/definitions/room"},
+        "identityEpoch":{"type":"integer","minimum":1},
+        "version":{"const":1}
+      }
     },
     "receipt":{
       "type":"object","required":["protocol","v","turn","ok","accepted","delivery"],"additionalProperties":false,

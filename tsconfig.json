@@ -16,5 +16,13 @@
     "noEmit": true
   },
   "include": ["src/**/*.ts", "tests/**/*.ts"],
-  "exclude": ["node_modules", "dist"]
+  "exclude": [
+    "node_modules",
+    "dist",
+    "tests/lite-policy-transport.test.ts",
+    "tests/lite-mainchain-e2e.test.ts",
+    "tests/lite-polish-s1-attachment-resume.test.ts",
+    "tests/lite-rework-r5.test.ts",
+    "tests/lite-webui-real-browser.test.ts"
+  ]
 }

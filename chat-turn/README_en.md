@@ -46,6 +46,10 @@ Use one non-streaming `speak` tool with `endsTurn:true`, an object schema and `a
 | `invalidate-message` | An approved World can report edits or withdrawals by original conversation, message ID and `version:1`. Block pending saves or suspend dependent memories. Duplicates are idempotent. Without notifications, evidence reflects what was known at save time. |
 | `ambient`, `followup`, `skip`, `stickers` | Negotiate ambient participation, limited follow-ups, silence and styling separately. Ambient and follow-up turns cannot write cards or keepsakes. |
 | `legacy-keys`, `legacy-tasks` | Optional compatibility. Key adoption needs local verification. Legacy v2 background jobs cannot send. New integrations can omit both. |
+| `attachments` (1.1) | Only after negotiation may the reply tool declare optional short-ref `attachments` (`A1..An`/`P1..Pn`, max 4) and emit per-unit `items` / `messageId` in delivery receipts. Omitted prior to negotiation to preserve 1.0 compatibility. |
+| `deferred-delivery` (1.1) | Allows the channel to initiate an isolated `op:"delivery-turn"` for a durable binding (reply + skip only; no ACT or memory writes). Backlogs >=24h set `askConfirmationOnly:true`. |
+| `artifact-catalog` (1.1) | Read-only paginated catalog search returning sanitized short refs (`P1..Pn`) without disk paths; revocation bumps `catalogEpoch` to invalidate old refs. |
+| `room-policy` (1.1) | Channel-initiated `op:"message-revoked"` notification to invalidate pending confirmations and published artifact resend mappings alongside real-time room policy checks. |
 
 Only `{error:"Turn busy"}` explicitly signals a retryable refusal within the original deadline. `resetHistory:true` and `warmReset:true` share a single rebuild allowance before admission, with `ok:false`, `calls:0`, `delivery:"skipped"` and no actual send. Keep the trigger key, replace the turn, archive and ticket. After history rotation, strip all earlier rows, quoted bodies, deltas, attachments and expansions. Stop if the current text cannot be separated. Never replay admitted attempts, platform actions, timeouts or uncertain outcomes.
 

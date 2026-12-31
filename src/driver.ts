@@ -330,6 +330,83 @@ export class OneBot {
     return false;
   }
 
+  /** 实时强制刷新查询群成员角色与禁言状态（no_cache: true），专供群管命令核权（E02）。 */
+  async groupMemberRole(
+    group: string,
+    user: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; role?: 'owner' | 'admin' | 'member'; shutUpUntilSec?: number }> {
+    if (!/^[1-9]\d*$/.test(group) || !/^[1-9]\d*$/.test(user)) return { ok: false };
+    const frame = await this.call('get_group_member_info', {
+      group_id: Number(group),
+      user_id: Number(user),
+      no_cache: true,
+    }, signal, 2_000);
+    if (frame?.status !== 'ok' || frame.retcode !== 0 || !isRecord(frame.data)) return { ok: false };
+    const rawRole = frame.data.role;
+    const role = rawRole === 'owner' || rawRole === 'admin' || rawRole === 'member' ? rawRole : undefined;
+    if (!role) return { ok: false };
+    const shutUpUntilSec = typeof frame.data.shut_up_timestamp === 'number' && Number.isFinite(frame.data.shut_up_timestamp)
+      ? frame.data.shut_up_timestamp
+      : undefined;
+    return { ok: true, role, shutUpUntilSec };
+  }
+
+  async getMessage(messageId: string, signal?: AbortSignal): Promise<{ ok: boolean; raw?: Frame }> {
+    if (!messageId) return { ok: false };
+    const frame = await this.call('get_msg', { message_id: /^\d+$/.test(messageId) ? Number(messageId) : messageId }, signal, 1_500);
+    if (frame?.status !== 'ok' || frame.retcode !== 0 || !isRecord(frame.data)) return { ok: false };
+    return { ok: true, raw: frame.data };
+  }
+
+  /** 发送单单元媒体附件（普通图片绝不打 sub_type=1 / '[动画表情]' 标签，与表情包严格分流 D06）。 */
+  async sendMediaUnit(params: {
+    targetKind: 'group' | 'dm';
+    targetId: string;
+    mediaKind: 'image' | 'audio' | 'video' | 'file';
+    name: string;
+    bytes?: Buffer;
+    remoteFilePath?: string;
+    replyTo?: string;
+    signal?: AbortSignal;
+  }): Promise<Receipt> {
+    if (!/^[1-9]\d*$/.test(params.targetId)) return { kind: 'rejected' };
+    const fileRef = params.remoteFilePath
+      ? params.remoteFilePath
+      : params.bytes
+        ? `base64://${params.bytes.toString('base64')}`
+        : undefined;
+    if (!fileRef) return { kind: 'rejected' };
+
+    if (params.mediaKind === 'file') {
+      const action = params.targetKind === 'group' ? 'upload_group_file' : 'upload_private_file';
+      const idKey = params.targetKind === 'group' ? 'group_id' : 'user_id';
+      const frame = await this.call(action, {
+        [idKey]: Number(params.targetId),
+        file: fileRef,
+        name: params.name,
+      }, params.signal, 25_000);
+      if (frame?.status === 'ok' && frame.retcode === 0) {
+        const fid = isRecord(frame.data) ? idOf(frame.data.file_id ?? frame.data.message_id, true) : undefined;
+        // R05: 缺少真实平台回执 ID 时按 unknown 处理，绝不伪造 file_xxx
+        return fid ? { kind: 'confirmed', id: fid } : { kind: 'unknown' };
+      }
+      if (frame?.status === 'failed' && Number.isSafeInteger(frame.retcode) && frame.retcode !== 0) {
+        return { kind: 'rejected' };
+      }
+      return { kind: 'unknown' };
+    }
+
+    const segType = params.mediaKind === 'audio' ? 'record' : params.mediaKind;
+    const message: Frame[] = [
+      ...(params.replyTo ? [{ type: 'reply', data: { id: params.replyTo } }] : []),
+      { type: segType, data: { file: fileRef } },
+    ];
+    const action = params.targetKind === 'group' ? 'send_group_msg' : 'send_private_msg';
+    const idKey = params.targetKind === 'group' ? 'group_id' : 'user_id';
+    return receipt(await this.call(action, { [idKey]: Number(params.targetId), message }, params.signal, 20_000));
+  }
+
   /** 查询群成员名片/昵称（带 256 条 10 分钟内存缓存），仅用于迎新/拍一拍称呼展示。 */
   async groupMemberName(group: string, user: string, signal?: AbortSignal): Promise<string | undefined> {
     if (!/^[1-9]\d*$/.test(group) || !/^[1-9]\d*$/.test(user)) return;

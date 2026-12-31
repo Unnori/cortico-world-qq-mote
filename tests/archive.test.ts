@@ -525,3 +525,89 @@ it('keeps newest digests first for today and performs stratified multi-day sampl
   expect(synced[0].scope).toBe(scope);
   expect(JSON.stringify(synced)).not.toContain('498403015');
 });
+
+it('recalling a repetition head cleans memory & repeat_state so subsequent repeats never deadlock flush() or stats() with FOREIGN KEY errors', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qqm-repeat-fk-'));
+  dirs.push(dir);
+  const scope = opaqueId('10000', '961578993');
+  const now = Date.now();
+  const store = new ArchiveStore(dir, 'Asia/Shanghai');
+  stores.push(store);
+
+  // Case 1: head flushed to SQLite, then recalled while a second identical message arrives
+  store.appendMessage(scope, '961578993', makeLine('r-1', 'u1', '甲', ['早安喵'], now));
+  store.flush();
+  store.appendMessage(scope, '961578993', makeLine('r-2', 'u2', '乙', ['早安喵'], now + 1000));
+  expect(store.deleteMessage(scope, 'r-1')).toBe(true);
+  store.appendMessage(scope, '961578993', makeLine('r-3', 'u3', '丙', ['早安喵'], now + 2000));
+  expect(() => store.flush()).not.toThrow();
+  expect(() => store.stats(now)).not.toThrow();
+  expect(() => store.pendingBatch(scope, { ...DIGEST_DEFAULTS, force: true, nowMs: now + 3000 })).not.toThrow();
+
+  // Case 2: head recalled while still in pendingWrites
+  store.appendMessage(scope, '961578993', makeLine('p-1', 'u1', '甲', ['测试复读'], now + 4000));
+  store.appendMessage(scope, '961578993', makeLine('p-2', 'u2', '乙', ['测试复读'], now + 5000));
+  expect(store.deleteMessage(scope, 'p-1')).toBe(true);
+  store.appendMessage(scope, '961578993', makeLine('p-3', 'u3', '丙', ['测试复读'], now + 6000));
+  expect(() => store.flush()).not.toThrow();
+
+  // Case 3: stale persisted repeat_state pointing to a deleted head across reopen
+  const raw = new DatabaseSync(store.location);
+  const staleTail = JSON.stringify([{
+    key: 'c1e9f87c1718b2d5a0c4e1cf1d3f2b22f4d14a4b3f74d3f2b93e0e251e9a4e10',
+    head: 'ghost-head-missing',
+    count: 3,
+    from: now,
+    to: now + 1000,
+    status: 'merged',
+    gap: false,
+  }]);
+  raw.prepare('INSERT OR REPLACE INTO repeat_state(scope, tail) VALUES(?, ?)').run(scope, staleTail);
+  raw.close();
+  store.close();
+  stores.pop();
+
+  const reopened = new ArchiveStore(dir, 'Asia/Shanghai');
+  stores.push(reopened);
+  reopened.appendMessage(scope, '961578993', makeLine('after-ghost', 'u4', '丁', ['普通消息'], now + 7000));
+  expect(() => reopened.flush()).not.toThrow();
+  expect(reopened.stats(now + 7000).totalMessages).toBeGreaterThanOrEqual(3);
+});
+
+it('orders FTS5 matches newest-first, scans past 400 rows in fallback mode, and reports coverage when query & speaker are omitted', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qqm-search-fix-'));
+  dirs.push(dir);
+  const store = new ArchiveStore(dir, 'Asia/Shanghai');
+  stores.push(store);
+  const scope = opaqueId('10000', '498403015');
+  const now = Date.parse('2026-12-27T14:00:00+08:00');
+
+  // 1) Older short messages containing "大肥鱼" (high BM25) vs newer longer messages
+  for (let i = 0; i < 10; i++) {
+    store.appendMessage(scope, '498403015', makeLine(`old-dfy-${i}`, 'u1', '甲', ['大肥鱼'], now - (50 - i) * 3600_000));
+  }
+  const latestLong = '我今天下午刚在群里认真讨论完大肥鱼模型路由切换以及长上下文缓存策略，结果大家都觉得这个方案确实很稳也很省额度';
+  store.appendMessage(scope, '498403015', makeLine('new-dfy-1', 'u2', '乙', [latestLong], now - 10 * 60_000));
+
+  // 2) Single-char / emoji hit buried behind >500 newer filler messages (previously missed by LIMIT 400)
+  store.appendMessage(scope, '498403015', makeLine('buried-dog', 'u3', '丙', ['我现在就是大肥鱼的狗🐶'], now - 20 * 3600_000));
+  for (let i = 0; i < 520; i++) {
+    store.appendMessage(scope, '498403015', makeLine(`fill-${i}`, 'u4', '丁', [`普通水群消息编号${i}`], now - (520 - i) * 1000));
+  }
+  store.flush();
+
+  const ftsHit = store.searchMessages(scope, { query: '大肥鱼', days: 7, limit: 8 }, now);
+  expect(ftsHit).toContain('认真讨论完大肥鱼模型路由切换');
+
+  const dogHit = store.searchMessages(scope, { query: '狗', days: 7, limit: 6 }, now);
+  expect(dogHit).toContain('我现在就是大肥鱼的狗🐶');
+
+  const emojiHit = store.searchMessages(scope, { query: '🐶', days: 7, limit: 6 }, now);
+  expect(emojiHit).toContain('我现在就是大肥鱼的狗🐶');
+
+  const coverage = store.searchMessages(scope, { days: 7 }, now);
+  expect(coverage).toContain('归档范围');
+  expect(coverage).toContain('共 532 条文字记录');
+  expect(coverage).toContain('最早：');
+  expect(coverage).toContain('最新：');
+});

@@ -37,7 +37,10 @@ export const AMBIENT_REJECT_LIMIT = 220;
 export const CASUAL_REPLY_LIMIT = 220;
 const SKIP_REASON_LIMIT = 64;
 const SEARCH_QUERY_LIMIT = 40;
+const PROACTIVE_TARGET_LIMIT = 64;
 export type SummaryRange = 'today' | 'yesterday' | '7d';
+export type ProactiveTargetFilter = 'all' | 'group' | 'dm';
+export type ProactiveTargetKind = 'group' | 'dm';
 
 export interface ReplyBudget {
   maxChars: number;
@@ -118,7 +121,7 @@ export function applyReplyBudget(
 
 export const QQMOTE_TOOL_DECLS = [{
   name: 'qqmote_reply',
-  description: '回复当前群聊或私聊触发句并结束本轮。配图间隔至少两条已确认文字；遇冲突、关闭或缺图只发文字。',
+  description: '回复当前群聊或私聊触发句并结束本轮。若需要画图、查记录或记忆，请先调用对应工具或同轮并列调用，切勿只口头答应而不调工具。配图间隔至少两条已确认文字；遇冲突、关闭或缺图只发文字。',
   tags: ['speak'],
   barrierAfter: true, endsTurn: true, interruptible: true,
   parameters: {
@@ -161,7 +164,7 @@ export const QQMOTE_TOOL_DECLS = [{
   },
 }, {
   name: 'qqmote_search',
-  description: '只读检索本群近 7 天文字聊天记录（不含图片）。仅在需要核实较早聊过的人、事或外号时调用。',
+  description: '只读检索本群近 7 天文字聊天记录（不含图片）。用于核实较早聊过的人、事或外号；query 与 speaker 都留空时返回本群归档时间范围与总条数。',
   tags: ['read'],
   interruptible: true,
   parameters: {
@@ -171,9 +174,37 @@ export const QQMOTE_TOOL_DECLS = [{
       query: { type: 'string', maxLength: SEARCH_QUERY_LIMIT, description: '关键词（可选）' },
       speaker: { type: 'string', maxLength: SEARCH_QUERY_LIMIT, description: '发言人昵称片段（可选）' },
       days: { type: 'integer', minimum: 1, maximum: 7, description: '回溯天数（1-7，默认 7）' },
-      limit: { type: 'integer', minimum: 1, maximum: 8, description: '最多返回条数（1-8，默认 6）' },
+      limit: { type: 'integer', minimum: 1, maximum: 15, description: '最多返回条数（1-15，默认 8）' },
     },
     required: ['turn'],
+  },
+}, {
+  name: 'qqmote_targets',
+  description: '查看已授权主动发 QQ 消息的群聊与好友名单（群名/群号、备注/昵称/QQ号）。',
+  tags: ['read'],
+  interruptible: true,
+  parameters: {
+    type: 'object', additionalProperties: false,
+    properties: {
+      kind: { type: 'string', enum: ['all', 'group', 'dm'], description: '筛选类型，默认 all' },
+      query: { type: 'string', maxLength: SEARCH_QUERY_LIMIT, description: '可选，按名称或号码过滤' },
+    },
+  },
+}, {
+  name: 'qqmote_send',
+  description: '主动向 QQ 群或好友发消息（非 QQ 现场用；现场回复用 qqmote_reply）。target 填已授权群号、QQ号、群名或备注/昵称。',
+  tags: ['act'],
+  interruptible: true,
+  parameters: {
+    type: 'object', additionalProperties: false,
+    properties: {
+      target: { type: 'string', minLength: 1, maxLength: PROACTIVE_TARGET_LIMIT, description: '群号、QQ号、群名或好友备注/昵称' },
+      targetType: { type: 'string', enum: ['group', 'dm'], description: '可选：group/dm；重名或未加白名单号码时必填' },
+      text: { type: 'string', minLength: 1, maxLength: LIMIT, description: '纯文本正文，不含链接或消息代码' },
+      sticker: { type: 'string', enum: MOODS, description: '可选，附本地表情' },
+      stickerFolder: { type: 'string', maxLength: 32, description: '可选，限定表情目录（配 sticker）' },
+    },
+    required: ['target', 'text'],
   },
 }] as const satisfies readonly Omit<ToolDef, 'handler'>[];
 
@@ -213,26 +244,37 @@ function buildStickerFolderProperty(folders?: readonly StickerFolderHint[]): Rec
 }
 
 export function replyTool(
-  send: (turn: string, text: string, signal?: AbortSignal, sticker?: Mood, stickerFolder?: string) => Promise<ToolOutcome>,
+  send: (turn: string, text: string, signal?: AbortSignal, sticker?: Mood, stickerFolder?: string, attachments?: string[]) => Promise<ToolOutcome>,
   stickerFolders?: readonly StickerFolderHint[],
+  allowAttachments = false,
 ): ToolDef {
   const baseDecl = QQMOTE_TOOL_DECLS[0];
-  const parameters = stickerFolders?.length
-    ? {
-        ...baseDecl.parameters,
-        properties: {
-          ...baseDecl.parameters.properties,
-          stickerFolder: buildStickerFolderProperty(stickerFolders),
-        },
-      }
-    : baseDecl.parameters;
+  const baseProps = {
+    ...baseDecl.parameters.properties,
+    ...(stickerFolders?.length ? { stickerFolder: buildStickerFolderProperty(stickerFolders) } : {}),
+    ...(allowAttachments
+      ? {
+          attachments: {
+            type: 'array' as const,
+            maxItems: 4,
+            items: { type: 'string' as const, maxLength: 16 },
+            description: '可选，本轮允许发送的短引用附件（A1..An / P1..Pn，最多 4 件）',
+          },
+        }
+      : {}),
+  };
+  const parameters = {
+    ...baseDecl.parameters,
+    properties: baseProps,
+  };
   return {
     ...baseDecl,
     parameters,
     async handler(args, { signal }) {
-      if (!isRecord(args) || Object.keys(args).some(key => key !== 'turn' && key !== 'text' && key !== 'sticker' && key !== 'stickerFolder')
+      if (!isRecord(args) || Object.keys(args).some(key => key !== 'turn' && key !== 'text' && key !== 'sticker' && key !== 'stickerFolder' && !(allowAttachments && key === 'attachments'))
           || (args.sticker !== undefined && !isMood(args.sticker))
           || (args.stickerFolder !== undefined && (typeof args.stickerFolder !== 'string' || [...args.stickerFolder.trim()].length > 32))
+          || (allowAttachments && args.attachments !== undefined && (!Array.isArray(args.attachments) || args.attachments.length > 4 || !args.attachments.every(x => typeof x === 'string' && /^[AP]\d+$/.test(x))))
           || typeof args.turn !== 'string' || typeof args.text !== 'string') return failed('未发送：参数无效');
       const text = sanitizeOutboundReply(args.text);
       const issue = hasOutboundSecretOrLink(text);
@@ -243,7 +285,8 @@ export function replyTool(
       if (signal?.aborted) return failed('未发送：已取消');
       const rawFolder = typeof args.stickerFolder === 'string' ? args.stickerFolder.trim() : '';
       const stickerFolder = args.sticker && rawFolder ? rawFolder : undefined;
-      return send(args.turn, text, signal, args.sticker, stickerFolder);
+      const refs = allowAttachments && Array.isArray(args.attachments) ? (args.attachments as string[]) : undefined;
+      return send(args.turn, text, signal, args.sticker, stickerFolder, refs);
     },
   };
 }
@@ -298,14 +341,96 @@ export function searchTool(
       if ((args.query !== undefined && typeof args.query !== 'string')
           || (args.speaker !== undefined && typeof args.speaker !== 'string')
           || (args.days !== undefined && (typeof args.days !== 'number' || !Number.isSafeInteger(args.days) || args.days < 1 || args.days > 7))
-          || (args.limit !== undefined && (typeof args.limit !== 'number' || !Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 8))) {
+          || (args.limit !== undefined && (typeof args.limit !== 'number' || !Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 15))) {
         return failed('未检索：参数范围无效');
       }
       if (signal?.aborted) return failed('未检索：已取消');
       const query = typeof args.query === 'string' ? [...redact(args.query).trim()].slice(0, SEARCH_QUERY_LIMIT).join('') : undefined;
       const speaker = typeof args.speaker === 'string' ? [...redact(args.speaker).trim()].slice(0, SEARCH_QUERY_LIMIT).join('') : undefined;
-      if (!query && !speaker) return failed('未检索：请至少提供 query 或 speaker');
       return search(args.turn, { query: query || undefined, speaker: speaker || undefined, days: args.days, limit: args.limit }, signal);
+    },
+  };
+}
+
+export function targetsTool(
+  listTargets: (
+    opts: { kind: ProactiveTargetFilter; query?: string },
+    signal?: AbortSignal,
+  ) => Promise<ToolOutcome> | ToolOutcome,
+): ToolDef {
+  return {
+    ...QQMOTE_TOOL_DECLS[4],
+    async handler(args, { signal }) {
+      const allowed = new Set(['kind', 'query']);
+      if (args !== undefined && (!isRecord(args) || Object.keys(args).some(k => !allowed.has(k)))) {
+        return failed('未查询：参数无效');
+      }
+      const rawKind = isRecord(args) ? args.kind : undefined;
+      const kind: ProactiveTargetFilter = rawKind === undefined ? 'all' : (rawKind === 'all' || rawKind === 'group' || rawKind === 'dm' ? rawKind : (() => '' as ProactiveTargetFilter)());
+      if (!kind) return failed('未查询：kind 须为 all / group / dm');
+      const rawQuery = isRecord(args) ? args.query : undefined;
+      if (rawQuery !== undefined && typeof rawQuery !== 'string') return failed('未查询：query 须为文本');
+      if (signal?.aborted) return failed('未查询：已取消');
+      const query = typeof rawQuery === 'string' ? [...redact(rawQuery).trim()].slice(0, SEARCH_QUERY_LIMIT).join('') : undefined;
+      return listTargets({ kind, query: query || undefined }, signal);
+    },
+  };
+}
+
+export function proactiveSendTool(
+  send: (
+    opts: {
+      target: string;
+      targetType?: ProactiveTargetKind;
+      text: string;
+      sticker?: Mood;
+      stickerFolder?: string;
+    },
+    signal?: AbortSignal,
+  ) => Promise<ToolOutcome>,
+  stickerFolders?: readonly StickerFolderHint[],
+): ToolDef {
+  const baseDecl = QQMOTE_TOOL_DECLS[5];
+  const parameters = {
+    ...baseDecl.parameters,
+    properties: {
+      ...baseDecl.parameters.properties,
+      ...(stickerFolders?.length ? { stickerFolder: buildStickerFolderProperty(stickerFolders) } : {}),
+    },
+  };
+  return {
+    ...baseDecl,
+    parameters,
+    async handler(args, { signal }) {
+      const allowed = new Set(['target', 'targetType', 'text', 'sticker', 'stickerFolder']);
+      if (!isRecord(args) || Object.keys(args).some(key => !allowed.has(key))
+          || typeof args.target !== 'string'
+          || (args.targetType !== undefined && args.targetType !== 'group' && args.targetType !== 'dm')
+          || typeof args.text !== 'string'
+          || (args.sticker !== undefined && !isMood(args.sticker))
+          || (args.stickerFolder !== undefined && (typeof args.stickerFolder !== 'string' || [...args.stickerFolder.trim()].length > 32))) {
+        return failed('未发送：参数无效');
+      }
+      const target = args.target.replace(/[\r\n\t]+/g, ' ').trim();
+      if (!target || [...target].length > PROACTIVE_TARGET_LIMIT) {
+        return failed('未发送：请填写有效的目标群号、QQ号、群名或好友昵称');
+      }
+      const text = sanitizeOutboundReply(args.text);
+      const issue = hasOutboundSecretOrLink(text);
+      if (issue === 'leak') return failed('未发送：内容含内部标记或错误回显');
+      if (!text || Array.from(text).length > LIMIT || issue === 'link_or_secret') {
+        return failed('未发送：需要 1–500 字纯文本，不含外链、凭证或消息代码');
+      }
+      if (signal?.aborted) return failed('未发送：已取消');
+      const rawFolder = typeof args.stickerFolder === 'string' ? args.stickerFolder.trim() : '';
+      const stickerFolder = args.sticker && rawFolder ? rawFolder : undefined;
+      return send({
+        target,
+        targetType: args.targetType,
+        text,
+        sticker: args.sticker,
+        stickerFolder,
+      }, signal);
     },
   };
 }

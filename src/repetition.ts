@@ -41,6 +41,16 @@ export class Repetitions {
   find(head: string) { return this.tail.find(t => t.head === head); }
   pendingHeads() { return this.tail.filter(t => t.status === 'pending').map(t => t.head); }
 
+  forget(msgId: string): boolean {
+    const before = this.tail.length;
+    this.tail = this.tail.filter(t => {
+      if (t.head !== msgId) return true;
+      if (t.status === 'pending') t.status = 'released';
+      return false;
+    });
+    return this.tail.length !== before;
+  }
+
   prune(cutoff: number) {
     this.tail = this.tail.filter(t => {
       if (t.from >= cutoff) return true;

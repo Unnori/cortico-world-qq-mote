@@ -19,7 +19,7 @@ const DIGEST_TEXT_BUDGET = 8000;
 export const AUTO_DIGEST_COOLDOWN_MS = 20 * 60_000;
 const INTERVAL_FALLBACK_MIN_MSGS = 30;
 const SEARCH_HIT_CHARS = 140;
-const SEARCH_TOTAL_CHARS = 1200;
+const SEARCH_TOTAL_CHARS = 2000;
 const SUMMARY_DAY_CHARS = 2400;
 const SUMMARY_7D_CHARS = 3200;
 const SUMMARY_DAY_FETCH_LIMIT = 30;
@@ -619,11 +619,30 @@ export class ArchiveStore {
     try {
       inserted = this.writeBatch(this.pendingWrites);
     } catch (err) {
-      const firstFailure = !this.retryMs;
-      this.retryMs = Math.min(30_000, this.retryMs * 2 || WRITE_FLUSH_MS);
-      this.scheduleFlush();
-      if (firstFailure) this.onWriteError?.(this.pendingWrites.length);
-      throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isForeignKeyError = /FOREIGN KEY constraint failed/i.test(msg);
+      if (!isForeignKeyError) {
+        const firstFailure = !this.retryMs;
+        this.retryMs = Math.min(30_000, this.retryMs * 2 || WRITE_FLUSH_MS);
+        this.scheduleFlush();
+        if (firstFailure) this.onWriteError?.(this.pendingWrites.length);
+        throw err;
+      }
+      // 仅在永久性外键约束错误时逐条隔离写入，仅丢弃失败行，绝不永久堵死队列与面板。
+      let rescued = 0;
+      const snapshot = [...this.pendingWrites];
+      this.pendingWrites.length = 0;
+      this.pendingKeys.clear();
+      this.retryMs = 0;
+      for (const row of snapshot) {
+        try {
+          rescued += this.writeBatch([row]);
+          this.rememberKey(`${row.scope}\0${row.msgId}`);
+        } catch {
+          // Drop only the permanently invalid row so subsequent reads/writes recover.
+        }
+      }
+      return rescued;
     }
     // 同步事务提交后才确认去重；打开库、取锁或提交失败时整批仍可重试。
     for (const key of this.pendingKeys) this.rememberKey(key);
@@ -669,8 +688,9 @@ export class ArchiveStore {
       for (const [scope, groupId] of seenMeta) upsertMeta.run(scope, groupId);
       for (const s of seenSenders.values()) upsertSender.run(s.scope, s.senderId, s.externalId, s.atMs);
 
-      const link = db.prepare('INSERT INTO repeat_links(scope,msg_id,head,at_ms) VALUES(?,?,?,?)');
+      const link = db.prepare('INSERT OR REPLACE INTO repeat_links(scope,msg_id,head,at_ms) VALUES(?,?,?,?)');
       const summary = db.prepare('INSERT OR REPLACE INTO repeat_summary(scope,head,n,end_ms) VALUES(?,?,?,?)');
+      const findMsg = db.prepare('SELECT id FROM messages WHERE scope=? AND msg_id=?');
       const members = db.prepare(`SELECT id, sender_id FROM messages WHERE scope=? AND
         (msg_id=? OR msg_id IN (SELECT msg_id FROM repeat_links WHERE scope=? AND head=?))`);
       const dropFts = ftsOk ? db.prepare('DELETE FROM messages_fts WHERE rowid=?') : undefined;
@@ -678,25 +698,35 @@ export class ArchiveStore {
       const orphaned = new Map<string, [string, string]>();
       for (const row of batch) {
         const { scope, msgId, repeat } = row;
-        if (!row.text || (repeat && repeat.head !== msgId)) {
-          link.run(scope, msgId, repeat?.head ?? null, row.atMs);
+        let resolvedRepeat = repeat;
+        if (resolvedRepeat && resolvedRepeat.head !== msgId && !findMsg.get(scope, resolvedRepeat.head)) {
+          this.repetitions.get(scope)?.forget(resolvedRepeat.head);
+          resolvedRepeat = undefined;
+        }
+        if (!row.text || (resolvedRepeat && resolvedRepeat.head !== msgId)) {
+          const headId = resolvedRepeat && resolvedRepeat.head !== msgId ? resolvedRepeat.head : null;
+          link.run(scope, msgId, headId, row.atMs);
         }
         if (!row.text) continue;
-        if (repeat?.merged) {
-          const head = repeat.head;
-          if (repeat.formed) {
-            const first = db.prepare('SELECT id FROM messages WHERE scope=? AND msg_id=?').get(scope, head)!;
-            for (const member of members.all(scope, head, scope, head)) {
-              const sender = String(member.sender_id);
-              orphaned.set(`${scope}\0${sender}`, [scope, sender]);
-              if (member.id === first.id) continue;
-              dropFts?.run(member.id);
-              dropRow.run(member.id);
+        if (resolvedRepeat?.merged) {
+          const head = resolvedRepeat.head;
+          const first = findMsg.get(scope, head) as { id: number } | undefined;
+          if (!first) {
+            this.repetitions.get(scope)?.forget(head);
+          } else {
+            if (resolvedRepeat.formed) {
+              for (const member of members.all(scope, head, scope, head)) {
+                const sender = String(member.sender_id);
+                orphaned.set(`${scope}\0${sender}`, [scope, sender]);
+                if (member.id === first.id) continue;
+                dropFts?.run(member.id);
+                dropRow.run(member.id);
+              }
+              db.prepare(`UPDATE messages SET sender_id='', account_id='', sender_label='' WHERE id=?`).run(first.id);
             }
-            db.prepare(`UPDATE messages SET sender_id='', account_id='', sender_label='' WHERE id=?`).run(first.id);
+            summary.run(scope, head, resolvedRepeat.count, row.atMs);
+            continue;
           }
-          summary.run(scope, head, repeat.count, row.atMs);
-          continue;
         }
         const res = insMsg.run(
           row.scope, row.msgId, row.atMs, row.senderId, row.accountId, row.senderLabel, row.replyTo, row.text, row.flags,
@@ -1214,7 +1244,7 @@ export class ArchiveStore {
     if (!has) return '本群尚无归档记录。';
 
     const days = Math.max(1, Math.min(7, Math.floor(opts.days ?? 7)));
-    const limit = Math.max(1, Math.min(8, Math.floor(opts.limit ?? 6)));
+    const limit = Math.max(1, Math.min(15, Math.floor(opts.limit ?? 8)));
     const cutoff = nowMs - days * 86_400_000;
     const terms = parseSearchTerms(opts.query ?? '');
     const speaker = opts.speaker?.normalize('NFKC').trim().toLowerCase() ?? '';
@@ -1228,12 +1258,44 @@ export class ArchiveStore {
       return true;
     };
 
+    const span = db.prepare(
+      'SELECT COUNT(*) AS n, MIN(at_ms) AS min_at, MAX(at_ms) AS max_at FROM messages WHERE scope = ? AND at_ms >= ?',
+    ).get(safeScope, cutoff) as { n: number; min_at: number | null; max_at: number | null } | undefined;
+    const spanCount = Number(span?.n ?? 0);
+    const fmtSpanStamp = (ms: number) => {
+      const t = this.formatTime(ms);
+      return `${t.md} ${t.hm}`;
+    };
+    const clipSnippet = (text: string) => {
+      const chars = [...text];
+      return chars.length > SEARCH_HIT_CHARS ? `${chars.slice(0, SEARCH_HIT_CHARS - 1).join('')}…` : text;
+    };
+
+    // 未提供关键词与发言人时，直接返回当前群在检索窗口内的归档覆盖范围与首尾消息摘要。
+    if (!terms.length && !speaker) {
+      if (!spanCount || span?.min_at === null || span?.min_at === undefined || span?.max_at === null || span?.max_at === undefined) {
+        return `近 ${days} 天内本群尚无归档记录。`;
+      }
+      const earliest = db.prepare(
+        'SELECT at_ms, sender_label, text FROM messages WHERE scope = ? AND at_ms >= ? ORDER BY at_ms ASC, id ASC LIMIT 1',
+      ).get(safeScope, cutoff) as { at_ms: number; sender_label: string; text: string } | undefined;
+      const latest = db.prepare(
+        'SELECT at_ms, sender_label, text FROM messages WHERE scope = ? AND at_ms >= ? ORDER BY at_ms DESC, id DESC LIMIT 1',
+      ).get(safeScope, cutoff) as { at_ms: number; sender_label: string; text: string } | undefined;
+      const lines = [
+        `本群近 ${days} 天归档范围：${fmtSpanStamp(span.min_at)} 至 ${fmtSpanStamp(span.max_at)}，共 ${spanCount} 条文字记录。`,
+      ];
+      if (earliest) lines.push(`最早：${fmtSpanStamp(earliest.at_ms)} ${earliest.sender_label}: ${clipSnippet(earliest.text)}`);
+      if (latest) lines.push(`最新：${fmtSpanStamp(latest.at_ms)} ${latest.sender_label}: ${clipSnippet(latest.text)}`);
+      return lines.join('\n');
+    }
+
     let rows: Array<{ at_ms: number; sender_label: string; text: string }> = [];
     const ftsQuery = buildFtsMatchQuery(terms);
     const ftsOk = ftsQuery ? this.ensureUnifiedFts(db) : false;
 
     if (ftsOk && ftsQuery) {
-      const scanCap = Math.min(120, Math.max(limit * 8, 32));
+      const scanCap = speaker ? Math.min(2000, Math.max(limit * 80, 400)) : Math.min(500, Math.max(limit * 20, 120));
       try {
         const candidates = db.prepare(`
           SELECT m.at_ms, COALESCE('[群体复读×'||s.n||']',m.sender_label) sender_label, m.text
@@ -1241,7 +1303,7 @@ export class ArchiveStore {
           JOIN messages m ON m.id = messages_fts.rowid
           LEFT JOIN repeat_summary s ON s.scope=m.scope AND s.head=m.msg_id
           WHERE messages_fts MATCH ? AND m.scope = ? AND m.at_ms >= ?
-          ORDER BY bm25(messages_fts) ASC, m.at_ms DESC
+          ORDER BY m.at_ms DESC
           LIMIT ?
         `).all(ftsQuery, safeScope, cutoff, scanCap) as typeof rows;
         rows = candidates.filter(matchesAll).slice(0, limit);
@@ -1250,19 +1312,46 @@ export class ArchiveStore {
       }
     }
 
-    // FTS5 未启用、含全角/单字/符号词或未命中时，按单群索引扫描候选并在 JS 层做 NFKC + Unicode 精确匹配。
+    // FTS5 未启用、含全角/单字/符号词或未命中时，按时间倒序游标分页扫描整段窗口，避免 LIMIT 400 截断。
     if (!rows.length) {
-      const candidates = db.prepare(`
-        SELECT at_ms, COALESCE((SELECT '[群体复读×'||s.n||']' FROM repeat_summary s
+      const PAGE_SIZE = 1000;
+      const MAX_FALLBACK_SCAN = 50_000;
+      const pageStmt = db.prepare(`
+        SELECT id, at_ms, COALESCE((SELECT '[群体复读×'||s.n||']' FROM repeat_summary s
           WHERE s.scope=messages.scope AND s.head=messages.msg_id), sender_label) sender_label, text FROM messages
-        WHERE scope = ? AND at_ms >= ?
-        ORDER BY at_ms DESC
-        LIMIT 400
-      `).all(safeScope, cutoff) as typeof rows;
-      rows = candidates.filter(matchesAll).slice(0, limit);
+        WHERE scope = ? AND at_ms >= ? AND (at_ms < ? OR (at_ms = ? AND id < ?))
+        ORDER BY at_ms DESC, id DESC
+        LIMIT ?
+      `);
+      let cursorAt = Number.MAX_SAFE_INTEGER;
+      let cursorId = Number.MAX_SAFE_INTEGER;
+      let scanned = 0;
+      while (rows.length < limit && scanned < MAX_FALLBACK_SCAN) {
+        const page = pageStmt.all(safeScope, cutoff, cursorAt, cursorAt, cursorId, PAGE_SIZE) as Array<{
+          id: number;
+          at_ms: number;
+          sender_label: string;
+          text: string;
+        }>;
+        if (!page.length) break;
+        scanned += page.length;
+        for (const r of page) {
+          if (matchesAll(r)) {
+            rows.push({ at_ms: r.at_ms, sender_label: r.sender_label, text: r.text });
+            if (rows.length >= limit) break;
+          }
+        }
+        if (page.length < PAGE_SIZE) break;
+        const last = page[page.length - 1];
+        cursorAt = Number(last.at_ms);
+        cursorId = Number(last.id);
+      }
     }
 
     if (!rows.length) {
+      if (spanCount > 0 && span?.min_at != null && span?.max_at != null) {
+        return `近 ${days} 天内未在本群查到匹配记录（当前归档覆盖 ${fmtSpanStamp(span.min_at)} 至 ${fmtSpanStamp(span.max_at)}，共 ${spanCount} 条）。`;
+      }
       return `近 ${days} 天内未在本群查到匹配记录。`;
     }
     rows.sort((a, b) => a.at_ms - b.at_ms);
@@ -1272,9 +1361,7 @@ export class ArchiveStore {
     for (const r of rows) {
       const t = this.formatTime(r.at_ms);
       const stamp = t.ymd === today ? t.hm : `${t.md} ${t.hm}`;
-      const chars = [...r.text];
-      const snippet = chars.length > SEARCH_HIT_CHARS ? `${chars.slice(0, SEARCH_HIT_CHARS - 1).join('')}…` : r.text;
-      const line = `${stamp} ${r.sender_label}: ${snippet}`;
+      const line = `${stamp} ${r.sender_label}: ${clipSnippet(r.text)}`;
       if (used + line.length + 1 > SEARCH_TOTAL_CHARS) break;
       out.push(line);
       used += line.length + 1;
@@ -1383,6 +1470,7 @@ export class ArchiveStore {
     const safeScope = assertScope(scope);
     const key = `${safeScope}\0${msgId}`;
     let removed = false;
+    const forgot = this.repetitions.get(safeScope)?.forget(msgId) ?? false;
     if (this.pendingKeys.delete(key)) {
       for (let i = this.pendingWrites.length - 1; i >= 0; i--) {
         if (this.pendingWrites[i].scope === safeScope && this.pendingWrites[i].msgId === msgId) {
@@ -1391,24 +1479,32 @@ export class ArchiveStore {
         }
       }
     }
+    for (const p of this.pendingWrites) {
+      if (p.scope === safeScope && p.repeat?.head === msgId) {
+        p.repeat = undefined;
+        p.view = undefined;
+      }
+    }
     const db = this.open(false);
-    if (!db) return removed;
+    if (!db) return removed || forgot;
     const row = db.prepare('SELECT id, text FROM messages WHERE scope=? AND msg_id=?').get(safeScope, msgId) as { id: number; text: string } | undefined;
-    if (!row) return removed;
     db.exec('BEGIN IMMEDIATE');
     try {
-      try {
-        if (this.ensureUnifiedFts(db)) {
-          db.prepare('DELETE FROM messages_fts WHERE rowid=?').run(row.id);
-        }
-      } catch { /* ignore */ }
       db.prepare('DELETE FROM repeat_links WHERE scope=? AND (msg_id=? OR head=?)').run(safeScope, msgId, msgId);
-      db.prepare('DELETE FROM messages WHERE id=?').run(row.id);
+      if (row) {
+        try {
+          if (this.ensureUnifiedFts(db)) {
+            db.prepare('DELETE FROM messages_fts WHERE rowid=?').run(row.id);
+          }
+        } catch { /* ignore */ }
+        db.prepare('DELETE FROM messages WHERE id=?').run(row.id);
+      }
+      if (forgot) this.saveTail(db, safeScope);
       db.exec('COMMIT');
-      return true;
+      return Boolean(row || removed || forgot);
     } catch {
       try { db.exec('ROLLBACK'); } catch { /* ignore */ }
-      return removed;
+      return removed || forgot;
     }
   }
 

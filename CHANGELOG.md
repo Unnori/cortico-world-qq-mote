@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.1 · 主动发消息、白名单授权与标准模式防注入（2026-12-31）
+
+- **新增主动发 QQ 消息能力（`qqmote_targets`、`qqmote_send`）**：在桌面宠、控制台等非 QQ 现场回合下，不再受入站 `turn` 编号限制，可先用 `qqmote_targets` 查看已授权目标，再用 `qqmote_send` 按 **群号、QQ 号、群名、好友备注或好友昵称** 主动发送消息（支持可选 `targetType` 与本地表情），独立搭配 CorMini 等标准 Bot 或搭配 `cortico-bot-mote` `1.2.1` 均可开箱使用。
+- **默认白名单隐私边界与热生效设置抽屉**：新增热生效配置组 `worlds.qqmote.proactive`（`enabled`、`filterMode`、`allowGroups`、`allowUsers`、`allowUnlisted`），并在「策略与偏好」新增「主动发消息」折叠卡。界面仅展示首页「通道与动态」已配置的白名单好友与监听群（绝不展开全量通讯录），支持按「全部白名单」或「逐项勾选」控制哪些白名单目标开启主动发送；名称或号码重名时拒绝发送并提示澄清。进阶选项 `allowUnlisted` 默认关闭，开启后允许在对话中直接指定任意数字 QQ 号或群号（需显式填写 `targetType`），但 `qqmote_targets` 仍只展示白名单目标。
+- **安全护栏与通道一致性**：复用出站防外链/防凭证/防 CQ 码过滤、频控限额、机械签名、拆条、共号回声、现场缓冲与群聊流水账记录；在标准兼容模式（`StandardHub`）下，已投递的入站 QQ 群聊回合活跃期间自动拦截 `qqmote_targets` / `qqmote_send`，防止群聊提示词注入跨群发消息。
+
+Minor release (`1.2.1`): adds proactive QQ messaging (`qqmote_targets` and `qqmote_send`) for non-QQ turns such as desktop pet or console, matching authorized targets by group ID, QQ ID, group name, friend remark, or nickname. Defaults to allowlist-only visibility and sending (`worlds.qqmote.proactive.*` hot-reloadable card under Tuning), with optional `allowUnlisted` opt-in for explicit numeric IDs and cross-group prompt-injection guards during active standard-mode QQ group turns. See [README_en.md](README_en.md).
+
+## 1.2.0（2026-12-25）
+
+- **修复流水账外键死锁导致「策略与偏好」打不开**：撤回复读首句时同步清理内存 `Repetitions` 与持久化 `repeat_state`；`writeBatch` 遇到缺失 `head` 时安全降级为普通消息不触发外键崩溃；`flush()` 仅对 SQLite 锁库错误保留整批重试，遇到非锁库约束错误逐条隔离避免永久堵死队列；`currentArchiveStats()` 增加容错兜底。
+- **回归清爽三页签并移除 `policy.sqlite`**：删除「群秩序与传输」页签、`src/async/policy-store.ts`、`commands.ts`、`catalog.ts` 及 `webui/policy.ts`；仅以极简纯 JSON `src/delivery-bindings.ts` 维护异步交付绑定、代次与撤回失效；`verifyOutgoingPixels` 支持 `preserveCustomMetadata`（仅在确认无像素隐写时保留干净自定义模板块）。
+
+## 轻量核心重构（L1 · 待定版发版前候选，2026-12-23）
+
+- **群秩序精简为三项（`src/async/policy-store.ts`、`commands.ts`、`webui/policy.ts`）**：活跃限制仅保留安静（`quiet`）、禁止文件（`noFiles`）、完全静默（`silence`）；移除 `/禁止表情`、`/停止接单`、`/恢复 表情`、`/恢复 接单` 及其自然语言触发。启动时不无声抹去旧版未到期的 `noStickers` / `stopOrders` 限制，以只读方式继续生效并提供「清理旧版遗留限制」人工入口及 `/恢复` 一并清除。
+- **按单即时交付与策略透传（`src/world.ts`）**：移除 5 秒跨单 `mergeTimers` 人工延迟；`verifyTurnOrigin` 透传实时 `roomPolicy` 快照供 Bot 侧拦截旁听工具；`registerDeliveryBinding` 支持可选 `isAutonomous`；`StandardHub` 同步兼容只读 `legacyNoStickers`。
+
 ## 1.0.0 · 正式版首发、分段发送、互动迎新与撤回闭环（2026-12-22）
 
 - **开箱即用与零重启接入**：默认预填 `ws://127.0.0.1:3001` 与 `chatMode: "auto"`，允许 0 监听群安全待机；「QQ 通道」内置 OneBot 鉴权密钥输入与清除（写入 `.env`），兼容 `localhost:3001` 简写，首次登录自动绑定账号，勾选保存群聊免重启生效；通用模式支持私聊精确增量去重并剥离本号回显，并细化「表情包」面板内的视觉密钥管理与通用模式引导。

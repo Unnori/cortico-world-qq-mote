@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "qqmote_reply",
-      "description": "回复当前群聊或私聊触发句并结束本轮。配图间隔至少两条已确认文字；遇冲突、关闭或缺图只发文字。",
+      "description": "回复当前群聊或私聊触发句并结束本轮。若需要画图、查记录或记忆，请先调用对应工具或同轮并列调用，切勿只口头答应而不调工具。配图间隔至少两条已确认文字；遇冲突、关闭或缺图只发文字。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -143,7 +143,7 @@
     },
     {
       "name": "qqmote_search",
-      "description": "只读检索本群近 7 天文字聊天记录（不含图片）。仅在需要核实较早聊过的人、事或外号时调用。",
+      "description": "只读检索本群近 7 天文字聊天记录（不含图片）。用于核实较早聊过的人、事或外号；query 与 speaker 都留空时返回本群归档时间范围与总条数。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -171,8 +171,8 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 8,
-            "description": "最多返回条数（1-8，默认 6）"
+            "maximum": 15,
+            "description": "最多返回条数（1-15，默认 8）"
           }
         },
         "required": [
@@ -185,6 +185,109 @@
       "summary": {
         "zh": "只读检索本群近 7 天的纯文字流水账（按关键词或发言人），物理限定于当前群。",
         "en": "Searches redacted text-only chat history of the current group within the past 7 days."
+      }
+    },
+    {
+      "name": "qqmote_targets",
+      "description": "查看已授权主动发 QQ 消息的群聊与好友名单（群名/群号、备注/昵称/QQ号）。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "all",
+              "group",
+              "dm"
+            ],
+            "description": "筛选类型，默认 all"
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 40,
+            "description": "可选，按名称或号码过滤"
+          }
+        }
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": {
+        "zh": "只读查看已授权主动发消息的 QQ 群与好友名单（群名/群号、备注/昵称/QQ号），默认仅限白名单目标。",
+        "en": "Lists allowlisted QQ groups and friends (names, remarks, nicknames, and IDs) authorized for proactive messaging."
+      }
+    },
+    {
+      "name": "qqmote_send",
+      "description": "主动向 QQ 群或好友发消息（非 QQ 现场用；现场回复用 qqmote_reply）。target 填已授权群号、QQ号、群名或备注/昵称。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "群号、QQ号、群名或好友备注/昵称"
+          },
+          "targetType": {
+            "type": "string",
+            "enum": [
+              "group",
+              "dm"
+            ],
+            "description": "可选：group/dm；重名或未加白名单号码时必填"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "纯文本正文，不含链接或消息代码"
+          },
+          "sticker": {
+            "type": "string",
+            "enum": [
+              "招呼",
+              "开心",
+              "偷笑",
+              "得意",
+              "撒娇",
+              "害羞",
+              "抱抱",
+              "加油",
+              "晚安",
+              "吃瓜",
+              "疑惑",
+              "震惊",
+              "委屈",
+              "无语",
+              "傲娇",
+              "摆烂",
+              "害怕",
+              "道歉",
+              "感谢",
+              "玩梗"
+            ],
+            "description": "可选，附本地表情"
+          },
+          "stickerFolder": {
+            "type": "string",
+            "maxLength": 32,
+            "description": "可选，限定表情目录（配 sticker）"
+          }
+        },
+        "required": [
+          "target",
+          "text"
+        ]
+      },
+      "tags": [
+        "act"
+      ],
+      "summary": {
+        "zh": "在非 QQ 现场回合（如桌面或控制台）按指定群号、QQ 号、群名或好友备注/昵称主动发送一条 QQ 消息。",
+        "en": "Proactively sends a QQ message to an authorized group or friend by ID, group name, remark, or nickname."
       }
     }
   ],
@@ -220,7 +323,7 @@
       "key": "worlds.qqmote.env",
       "title": "群聊与私聊现场",
       "role": "envPrompt",
-      "content": "按行序和引用理解。p 标发言账号，m 标消息，@你指本号。回复和动作里用发言人昵称或“说……的那位”，不用内部编号。群体复读不归个人。m1#2 指首条第 2 附件；“GIF动图2×2四帧”是同一动图的连续帧①→④。缺引用或原图请重发，不猜、不解释内部窗口。\n- 续接（原因=followup）只回应呼叫者新增的问题或图片，已答完可跳过。\n- 发言用 qqmote_reply（至多一条），问旧图可请对方引用，争吵不配图，未确认勿重发。\n- 找本号共用者、无关、突兀、已答完或机器人互刷时用 qqmote_skip。\n- 仅应要求总结或查证时用 qqmote_summary / qqmote_search（本群近 7 天文字）。\n- 旁听（原因=ambient）无图非点名，只接近期热聊，无必要即 qqmote_skip。\n"
+      "content": "按行序和引用理解。p 标发言账号，m 标消息，@你指本号。回复和动作里用发言人昵称或“说……的那位”，不用内部编号。群体复读不归个人。m1#2 指首条第 2 附件；“GIF动图2×2四帧”是同一动图的连续帧①→④。缺引用或原图请重发，不猜、不解释内部窗口。\n- 续接（原因=followup）只回应呼叫者新增的问题或图片，已答完可跳过。\n- 发言用 qqmote_reply（至多一条），问旧图可请对方引用，争吵不配图，未确认勿重发。\n- 找本号共用者、无关、突兀、已答完或机器人互刷时用 qqmote_skip。\n- 仅应要求总结或查证用 qqmote_summary / qqmote_search（近 7 天文字）。\n- 旁听（原因=ambient）无图非点名，只接近期热聊，无必要即 qqmote_skip。\n- 非 QQ 现场主动发消息用 qqmote_targets / qqmote_send，现场回复用 qqmote_reply。\n"
     }
   ]
 }

@@ -26,12 +26,14 @@ it('constructs offline with no secrets and cannot send without a delivered route
   expect(ctx.cfg.enabled).toBe(false);
   const world = definition.create(ctx);
   const tools = world.tools();
-  expect(tools.map(t => t.name)).toEqual(['qqmote_reply', 'qqmote_skip', 'qqmote_summary', 'qqmote_search']);
+  expect(tools.map(t => t.name)).toEqual(['qqmote_reply', 'qqmote_skip', 'qqmote_summary', 'qqmote_search', 'qqmote_targets', 'qqmote_send']);
   const result = await tools[0].handler({ turn: 'made-up', text: 'test' }, { role: 'main', log: nullLogger() });
   expect(result).toMatchObject({ failed: true });
   expect(await tools[1].handler({ turn: 'made-up', reason: 'not for me' }, { role: 'main', log: nullLogger() })).toMatchObject({ failed: true });
   expect(await tools[2].handler({ turn: 'made-up', range: 'today' }, { role: 'main', log: nullLogger() })).toMatchObject({ failed: true });
   expect(await tools[3].handler({ turn: 'made-up', query: '300' }, { role: 'main', log: nullLogger() })).toMatchObject({ failed: true });
+  expect(await tools[4].handler({}, { role: 'main', log: nullLogger() })).toMatchObject({ failed: true });
+  expect(await tools[5].handler({ target: '10001', text: 'hello' }, { role: 'main', log: nullLogger() })).toMatchObject({ failed: true });
   expect(world.webUi?.().lamps?.[0].state).toBe('offline');
   const env = await renderWorldEnvPrompt(world);
   expect(env.text).toContain('qqmote_reply');

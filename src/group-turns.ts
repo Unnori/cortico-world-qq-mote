@@ -12,6 +12,7 @@ export interface GroupRequest {
   receivedAtMs: number;
   history: readonly Line[];
   linked: Line[];
+  turnLines?: Line[];
   recent?: Line;
   quote?: Line;
   answer?: Line;
@@ -225,6 +226,7 @@ export class GroupTurns {
   }
 
   freeze(req: GroupRequest, buffer: SceneBuffer) {
+    req.turnLines = [...req.linked];
     if (req.reason === 'followup') {
       const f = this.focus;
       if (f?.next !== req) return false;

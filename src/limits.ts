@@ -288,7 +288,7 @@ export class ChatLimits {
     };
   }
 
-  reserveSend(want: number, now: number):
+  reserveSend(want: number, now: number, opts?: { priority?: 'normal' | 'delivery'; deliveryReserve?: number }):
     | { ok: true; granted: number; lease: SendLease }
     | { ok: false; reason: SendBlockReason } {
     if (this.backoff || now < this.mutedUntilMs) {
@@ -298,7 +298,11 @@ export class ChatLimits {
       return { ok: false, reason };
     }
     prune(this.sends, now - 5 * MINUTE);
-    const free = this.cfg.maxSendsPer5Minutes - (this.sends.length + this.reservedCount());
+    const limit = this.cfg.maxSendsPer5Minutes;
+    const rawReserve = opts?.deliveryReserve ?? 0;
+    const effectiveReserve = opts?.priority === 'delivery' || limit < 3 ? 0 : Math.min(rawReserve, limit - 1);
+    const effectiveCap = Math.max(1, limit - effectiveReserve);
+    const free = effectiveCap - (this.sends.length + this.reservedCount());
     if (free <= 0) {
       this.stats.blocked++;
       this.lastBlock = { reason: 'send', atMs: now };
@@ -416,8 +420,8 @@ export class ChatLimits {
     this.stats.wakes++;
   }
 
-  claimSend(now: number) {
-    const res = this.reserveSend(1, now);
+  claimSend(now: number, opts?: { priority?: 'normal' | 'delivery'; deliveryReserve?: number }) {
+    const res = this.reserveSend(1, now, opts);
     if (!res.ok) return false;
     const step = res.lease.beginAttempt(now);
     res.lease.release();

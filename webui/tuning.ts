@@ -11,7 +11,7 @@ import {
 import { svgIcon, type IconId } from './icons.ts';
 import {
   confirmChange, createChipEditor, createGroupFilter, fillTemplate, integerFields, isAllowedRemoteUrl, isValidQqId,
-  qqmBtn, replaceChoices, revealInput, splitIdInput, splitTokenInput, groupCheck, tintChannel,
+  qqmBtn, replaceChoices, revealInput, splitIdInput, splitTokenInput, groupCheck, tintChannel, type FriendItem,
 } from './shared.ts';
 
 interface SharedBotPeerRule {
@@ -45,6 +45,14 @@ interface SplitDraft {
   maxTotalSec: number;
 }
 
+interface ProactiveDraft {
+  enabled: boolean;
+  filterMode: 'all' | 'custom';
+  allowGroups: string;
+  allowUsers: string;
+  allowUnlisted: boolean;
+}
+
 interface PokeDraft extends NoticeModeDraft {
   fixedReplies: string;
   llmPrompt: string;
@@ -74,6 +82,7 @@ interface TuningConfig {
   groupLimits: Record<string, GroupLimitOverride>;
   scene: { maxLines: number; maxTokens: number; maxAgeHours: number; standardMode?: 'incremental' | 'compact'; splitBubbles?: boolean };
   split: SplitDraft;
+  proactive: ProactiveDraft;
   ambient: {
     enabled: boolean;
     groups: string;
@@ -147,6 +156,11 @@ interface TuningSnapshot {
   digestingGroup?: string;
   archiveStats: ArchiveStats;
   limitWindows?: LimitWindowsSnapshot;
+  proactiveWhitelist?: {
+    dmListening: boolean;
+    groups: { id: string; name: string; listening: boolean }[];
+    friends: FriendItem[];
+  };
   cfg: TuningConfig;
   groups: { id: string; name: string; listening: boolean }[];
 }
@@ -203,6 +217,13 @@ function cloneCfg(cfg: TuningConfig): TuningConfig {
       maxParts: cfg.split?.maxParts ?? 3,
       pace: cfg.split?.pace === 'none' || cfg.split?.pace === 'fast' || cfg.split?.pace === 'slow' ? cfg.split.pace : 'normal',
       maxTotalSec: cfg.split?.maxTotalSec ?? 8,
+    },
+    proactive: {
+      enabled: cfg.proactive?.enabled !== false,
+      filterMode: cfg.proactive?.filterMode === 'custom' ? 'custom' : 'all',
+      allowGroups: cfg.proactive?.allowGroups ?? '',
+      allowUsers: cfg.proactive?.allowUsers ?? '',
+      allowUnlisted: cfg.proactive?.allowUnlisted === true,
     },
     ambient: { ...cfg.ambient },
     archive: { ...cfg.archive },
@@ -321,6 +342,7 @@ export async function mountTuning(ctx: WebUiPanelContext) {
   let saveReport = '';
   const groups = [
     { key: 'qqmote', id: 'world:qqmote', label: t.tuningBaseGroup },
+    { key: 'proactive', id: 'world:qqmote:proactive', label: t.tuningCardProactive },
     { key: 'limits', id: 'world:qqmote:limits', label: t.tuningCardLimits },
     { key: 'split', id: 'world:qqmote:split', label: t.tuningCardSplit },
     { key: 'ambient', id: 'world:qqmote:ambient', label: t.tuningCardAmbient },
@@ -528,6 +550,164 @@ export async function mountTuning(ctx: WebUiPanelContext) {
 
   wakeSheet.body.append(wakeWordsBlock, wakeToggleGrid, wakeAdv.el);
   root.append(wakeSheet.el);
+
+  // 2a. 抽屉 P：主动发消息（热生效：仅展示首页已配置的白名单好友与监听群，不展开全量通讯录）
+  const proactiveSheet = makeFold('tuning-proactive', t.tuningCardProactive, 'nori-mail-folder', t.tuningHotTag, 'on', false);
+  const proactiveEnabledCb = ui.checkbox(t.proactiveEnabled, {
+    checked: draft.proactive.enabled,
+    onChange: checked => {
+      draft.proactive.enabled = checked;
+      syncUi();
+    },
+  });
+  const proactiveBody = ui.h('div', 'un-qqm-sub-stack');
+
+  const getProactiveWhitelistGroups = () => snap.proactiveWhitelist?.groups ?? snap.groups.filter(g => g.listening);
+  const getProactiveWhitelistFriends = () => snap.proactiveWhitelist?.friends ?? [];
+  const effectiveProactiveGroupSet = (cfg: ProactiveDraft) => {
+    const wl = getProactiveWhitelistGroups().map(g => g.id);
+    if (cfg.filterMode !== 'custom') return new Set(wl);
+    const picked = new Set(splitIdInput(cfg.allowGroups));
+    return new Set(wl.filter(id => picked.has(id)));
+  };
+  const effectiveProactiveUserSet = (cfg: ProactiveDraft) => {
+    const wl = getProactiveWhitelistFriends().map(f => f.id);
+    if (cfg.filterMode !== 'custom') return new Set(wl);
+    const picked = new Set(splitIdInput(cfg.allowUsers));
+    return new Set(wl.filter(id => picked.has(id)));
+  };
+
+  const proactiveModeSeg = ui.segmented([
+    { value: 'all', label: t.proactiveModeAll },
+    { value: 'custom', label: t.proactiveModeCustom },
+  ], {
+    value: draft.proactive.filterMode,
+    size: 'sm',
+    onSelect: v => {
+      const nextMode = v === 'custom' ? 'custom' : 'all';
+      if (nextMode === 'custom' && draft.proactive.filterMode !== 'custom') {
+        draft.proactive.allowGroups = getProactiveWhitelistGroups().map(g => g.id).join(', ');
+        draft.proactive.allowUsers = getProactiveWhitelistFriends().map(f => f.id).join(', ');
+      }
+      draft.proactive.filterMode = nextMode;
+      syncUi();
+    },
+  });
+  proactiveModeSeg.el.setAttribute('aria-label', t.proactiveFilterMode);
+  const proactiveModeBlock = ui.h('div', 'un-qqm-field-block');
+  proactiveModeBlock.append(
+    ui.h('div', 'un-qqm-field-label', t.proactiveFilterMode),
+    proactiveModeSeg.el,
+    ui.h('p', 'un-qqm-desc', t.proactiveWhitelistHint),
+  );
+
+  const proactiveUsersBlock = ui.h('div', 'un-qqm-field-block');
+  proactiveUsersBlock.append(
+    ui.h('div', 'un-qqm-field-label', t.proactiveAllowUsers),
+    ui.h('p', 'un-qqm-desc', t.proactiveAllowUsersHint),
+  );
+  const proactiveUserCloud = ui.h('div', 'un-qqm-check-grid');
+  proactiveUsersBlock.append(proactiveUserCloud);
+
+  const proactiveGroupsBlock = ui.h('div', 'un-qqm-field-block');
+  proactiveGroupsBlock.append(
+    ui.h('div', 'un-qqm-field-label', t.proactiveAllowGroups),
+    ui.h('p', 'un-qqm-desc', t.proactiveAllowGroupsHint),
+  );
+  const proactiveGroupFilter = createGroupFilter(ctx, t, () => renderProactiveLists());
+  const proactiveGroupCloud = ui.h('div', 'un-qqm-check-grid');
+  proactiveGroupsBlock.append(proactiveGroupFilter.bar, proactiveGroupCloud);
+
+  const proactiveAdv = memoFold('proactive', t.tuningAdvProactive);
+  const proactiveAllowUnlistedCb = ui.checkbox(t.proactiveAllowUnlisted, {
+    checked: draft.proactive.allowUnlisted,
+    onChange: checked => {
+      draft.proactive.allowUnlisted = checked;
+      syncUi();
+    },
+  });
+  proactiveAdv.body.append(
+    toggleRow(proactiveAllowUnlistedCb, ui.pill(t.proactiveUnlistedWarnTag, 'plain')),
+    ui.h('p', 'un-qqm-desc', t.proactiveAllowUnlistedHint),
+  );
+
+  proactiveBody.append(proactiveModeBlock, proactiveUsersBlock, proactiveGroupsBlock, proactiveAdv.el);
+  proactiveSheet.body.append(
+    ui.h('p', 'un-qqm-desc', t.proactiveSectionHint),
+    toggleRow(proactiveEnabledCb),
+    proactiveBody,
+  );
+  root.append(proactiveSheet.el);
+
+  function renderProactiveLists() {
+    const disabled = !draft.proactive.enabled;
+    const wlFriends = getProactiveWhitelistFriends();
+    const pickedUsers = effectiveProactiveUserSet(draft.proactive);
+    const savedUsers = effectiveProactiveUserSet(baseline.proactive);
+    if (!wlFriends.length) {
+      proactiveUserCloud.replaceChildren(ui.h('span', 'un-qqm-chip-empty', t.proactiveUsersEmpty));
+    } else {
+      const dmListening = snap.proactiveWhitelist?.dmListening !== false;
+      replaceChoices(proactiveUserCloud, ...wlFriends.map(f => {
+        const label = ui.h('label', 'un-qqm-check');
+        const box = ui.h('input');
+        box.type = 'checkbox';
+        box.checked = pickedUsers.has(f.id);
+        box.dataset.choice = `dm:${f.id}`;
+        box.disabled = disabled;
+        box.onchange = () => {
+          const nextUsers = new Set(pickedUsers);
+          if (box.checked) nextUsers.add(f.id);
+          else nextUsers.delete(f.id);
+          if (draft.proactive.filterMode !== 'custom') {
+            draft.proactive.filterMode = 'custom';
+            draft.proactive.allowGroups = [...effectiveProactiveGroupSet(draft.proactive)].join(', ');
+            proactiveModeSeg.setValue('custom');
+          }
+          draft.proactive.allowUsers = [...nextUsers].join(', ');
+          syncUi();
+        };
+        const display = f.remark && f.nickname && f.remark !== f.nickname
+          ? `${f.remark} (${f.nickname}) · ${f.id}`
+          : f.name && f.name !== f.id ? `${f.name} · ${f.id}` : f.id;
+        const textEl = ui.h('span', null, display);
+        tintChannel(textEl, f.id, 'dm');
+        label.append(box, textEl);
+        if (!dmListening) label.append(ctx.ui.h('small', null, t.proactiveDmNotListening));
+        if (savedUsers.has(f.id) !== pickedUsers.has(f.id)) label.append(ctx.ui.h('small', 'un-qqm-change', t.pending));
+        return label;
+      }));
+    }
+
+    const wlGroups = getProactiveWhitelistGroups();
+    const pickedGroups = effectiveProactiveGroupSet(draft.proactive);
+    const savedGroups = effectiveProactiveGroupSet(baseline.proactive);
+    if (!wlGroups.length) {
+      proactiveGroupFilter.bar.hidden = true;
+      proactiveGroupCloud.classList.remove('is-scroll');
+      proactiveGroupCloud.replaceChildren(ui.h('span', 'un-qqm-chip-empty', t.proactiveGroupsEmpty));
+      return;
+    }
+    const { items, large } = proactiveGroupFilter.apply(wlGroups, pickedGroups);
+    proactiveGroupCloud.classList.toggle('is-scroll', large);
+    if (!items.length) {
+      proactiveGroupCloud.replaceChildren(ui.h('span', 'un-qqm-chip-empty', t.tuningGroupNoMatch));
+      return;
+    }
+    replaceChoices(proactiveGroupCloud, ...items.map(g =>
+      groupCheck(ctx, t, g, pickedGroups.has(g.id), savedGroups.has(g.id), () => {
+        const nextGroups = new Set(pickedGroups);
+        if (nextGroups.has(g.id)) nextGroups.delete(g.id);
+        else nextGroups.add(g.id);
+        if (draft.proactive.filterMode !== 'custom') {
+          draft.proactive.filterMode = 'custom';
+          draft.proactive.allowUsers = [...effectiveProactiveUserSet(draft.proactive)].join(', ');
+          proactiveModeSeg.setValue('custom');
+        }
+        draft.proactive.allowGroups = [...nextGroups].join(', ');
+        syncUi();
+      }, disabled)));
+  }
 
   // 2b. 抽屉 L：聊天频率与防刷屏（热生效：实时额度 + 4 档预设 + 分类参数 + 按群覆盖）
   const limitsSheet = makeFold('tuning-limits', t.tuningCardLimits, 'nori-shield-alert', t.tuningHotTag, 'on', true);
@@ -1655,6 +1835,9 @@ export async function mountTuning(ctx: WebUiPanelContext) {
     wakeOnReplyCb.setChecked(draft.wakeOnReply);
     wakeOnOwnerCb.setChecked(draft.sharedAccount.wakeOnOwner);
     ignoreEditor.setValues(splitIdInput(draft.ignoreUsers), keepInput);
+    proactiveEnabledCb.setChecked(draft.proactive.enabled);
+    proactiveModeSeg.setValue(draft.proactive.filterMode);
+    proactiveAllowUnlistedCb.setChecked(draft.proactive.allowUnlisted);
     hydrateLimitInputs(keepInput);
     renderGroupOverrides();
 
@@ -1735,6 +1918,7 @@ export async function mountTuning(ctx: WebUiPanelContext) {
 
   function computeDiff() {
     const qqmote: Record<string, ConfigValue> = {};
+    const proactive: Record<string, ConfigValue> = {};
     const limits: Record<string, ConfigValue> = {};
     const split: Record<string, ConfigValue> = {};
     const ambient: Record<string, ConfigValue> = {};
@@ -1892,8 +2076,27 @@ export async function mountTuning(ctx: WebUiPanelContext) {
     const wgOld = normList(baseline.welcome.groups, true);
     if (wgNew !== wgOld) { notices['worlds.qqmote.welcome.groups'] = wgNew; hasHot = true; }
 
+    if (draft.proactive.enabled !== baseline.proactive.enabled) {
+      proactive['worlds.qqmote.proactive.enabled'] = draft.proactive.enabled;
+      hasHot = true;
+    }
+    if (draft.proactive.filterMode !== baseline.proactive.filterMode) {
+      proactive['worlds.qqmote.proactive.filterMode'] = draft.proactive.filterMode;
+      hasHot = true;
+    }
+    const pgNew = normList(draft.proactive.allowGroups, true);
+    const pgOld = normList(baseline.proactive.allowGroups, true);
+    if (pgNew !== pgOld) { proactive['worlds.qqmote.proactive.allowGroups'] = pgNew; hasHot = true; }
+    const puNew = normList(draft.proactive.allowUsers, true);
+    const puOld = normList(baseline.proactive.allowUsers, true);
+    if (puNew !== puOld) { proactive['worlds.qqmote.proactive.allowUsers'] = puNew; hasHot = true; }
+    if (draft.proactive.allowUnlisted !== baseline.proactive.allowUnlisted) {
+      proactive['worlds.qqmote.proactive.allowUnlisted'] = draft.proactive.allowUnlisted;
+      hasHot = true;
+    }
+
     const pending = wakeWordsEditor.hasPending() || ignoreEditor.hasPending() || ambKwEditor.hasPending() || peerPending();
-    return { qqmote, limits, split, ambient, archive, signature, notices, cold, hasCold, dirty: hasHot || hasCold || !!numbers.invalid() || pending };
+    return { qqmote, proactive, limits, split, ambient, archive, signature, notices, cold, hasCold, dirty: hasHot || hasCold || !!numbers.invalid() || pending };
   }
 
   function syncUi() {
@@ -1910,6 +2113,20 @@ export async function mountTuning(ctx: WebUiPanelContext) {
     wakeSheet.note.textContent = fillTemplate(t.tuningNoteWake, { words: wwList.length, ignored: igList.length,reply:draft.wakeOnReply?t.tuningOn:t.tuningOff });
     wakeAdv.note.textContent = fillTemplate(t.tuningAdvWakeNote, { ignored: igList.length, peers: draft.sharedBotPeers.length });
     renderPeerRules();
+
+    const activeProactiveGroups = effectiveProactiveGroupSet(draft.proactive).size;
+    const activeProactiveUsers = effectiveProactiveUserSet(draft.proactive).size;
+    proactiveBody.classList.toggle('is-muted', !draft.proactive.enabled);
+    proactiveBody.inert = !draft.proactive.enabled;
+    proactiveAllowUnlistedCb.input.disabled = !draft.proactive.enabled;
+    proactiveSheet.note.textContent = !draft.proactive.enabled
+      ? t.tuningOff
+      : fillTemplate(
+        draft.proactive.allowUnlisted ? t.tuningNoteProactiveUnlisted : t.tuningNoteProactiveWhitelist,
+        { groups: activeProactiveGroups, users: activeProactiveUsers },
+      );
+    proactiveAdv.note.textContent = draft.proactive.allowUnlisted ? t.tuningAdvProactiveOn : t.tuningAdvProactiveOff;
+    renderProactiveLists();
 
     const activePreset: LimitPresetId = forceCustomPreset ? 'custom' : detectLimitPreset(draft.limits);
     limitPresetSeg.setValue(activePreset);
@@ -2065,6 +2282,7 @@ export async function mountTuning(ctx: WebUiPanelContext) {
       if(changed)sheet.note.textContent=`${t.pending} · ${sheet.note.textContent}`;
     };
     mark(limitsSheet,!!Object.keys(diff.limits).length);
+    mark(proactiveSheet,!!Object.keys(diff.proactive).length);
     mark(splitSheet,!!Object.keys(diff.split).length);
     mark(archSheet,!!Object.keys(diff.archive).length);
     mark(ambSheet,!!Object.keys(diff.ambient).length||ambKwEditor.hasPending());
@@ -2136,6 +2354,12 @@ export async function mountTuning(ctx: WebUiPanelContext) {
     for (const id of splitIdInput(draft.ignoreUsers)) {
       if (!isValidQqId(id)) return t.tuningBadQq;
     }
+    for (const id of splitIdInput(draft.proactive.allowGroups)) {
+      if (!isValidQqId(id)) return t.tuningBadQq;
+    }
+    for (const id of splitIdInput(draft.proactive.allowUsers)) {
+      if (!isValidQqId(id)) return t.tuningBadQq;
+    }
     if (!inRange(draft.poke.cooldownSec, 0, 600) || !inRange(draft.welcome.cooldownSec, 0, 600)
         || !inRange(draft.split.maxParts, 2, 6) || !inRange(draft.split.maxTotalSec, 0, 30)) {
       return t.tuningBadRange;
@@ -2191,9 +2415,11 @@ export async function mountTuning(ctx: WebUiPanelContext) {
         confirmed.push(label);
         // 每个配置组独立提交。即使后续写入或回读失败，撤销也只能回到已确认的值。
         if (key === 'qqmote') {
-          const { limits, groupLimits, split, ambient, archive, digest, signature, poke, welcome } = baseline;
-          baseline = { ...submitted, limits, groupLimits, split, ambient, archive, digest, signature, poke, welcome };
+          const { proactive, limits, groupLimits, split, ambient, archive, digest, signature, poke, welcome } = baseline;
+          baseline = { ...submitted, proactive, limits, groupLimits, split, ambient, archive, digest, signature, poke, welcome };
           for (const field of diff.cold) pendingRestart.add(field.label);
+        } else if (key === 'proactive') {
+          baseline = { ...baseline, proactive: { ...submitted.proactive } };
         } else if (key === 'limits') {
           baseline = { ...baseline, limits: cloneLimits(submitted.limits), groupLimits: cloneGroupLimits(submitted.groupLimits) };
         } else if (key === 'split') {
