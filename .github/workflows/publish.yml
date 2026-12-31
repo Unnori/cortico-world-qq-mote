@@ -42,7 +42,6 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
 
       - name: Update npm for Trusted Publishing
@@ -118,4 +117,4 @@ jobs:
             echo "${pkg_name}@${version} is already published on npm; skipping duplicate publish."
             exit 0
           fi
-          npm publish "./${archives[0]}" --ignore-scripts --access public
+          npm publish "./${archives[0]}" --ignore-scripts --access public --registry=https://registry.npmjs.org/
